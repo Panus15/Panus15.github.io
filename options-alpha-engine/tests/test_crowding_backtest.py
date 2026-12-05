@@ -380,6 +380,242 @@ def test_pairs_are_auditable_and_the_summary_renders():
         assert want in text, text
 
 
+# --------------------------------------------------------------------------
+# 7. the hedged short call against an independent ledger
+#
+# The tests above check signs and that each cost bites. A mutation sweep showed
+# that is not the same as checking the AMOUNT: the entry fee could vanish or the
+# whole spread be charged, the expiry bar go unmarked, an assigned call keep no
+# shares, the rebalance charge go negative, and the hedge ignore the contract
+# size, all without a failure. So one trade is re-derived as positions and cash.
+# --------------------------------------------------------------------------
+
+def _zigzag(n, s0=100.0, up=1.012, down=0.99):
+    px = [s0]
+    for i in range(1, n):
+        px.append(px[-1] * (up if i % 2 else down))
+    return px
+
+
+def _oracle_short_call(prices, t, dte, K, iv, r, q, hedge_bps, spread_frac, mult):
+    """Shares held times price, minus the call's value, bar to bar; less the cost
+    of trading shares to the new delta. At expiry the call is worth its intrinsic
+    and, if it finishes in the money, is covered by `mult` shares."""
+    def call(S, rem):
+        if rem <= 0:
+            return max(S - K, 0.0), (1.0 if S > K else 0.0)
+        g = pricing.greeks(S, K, rem, r, q, iv, "call")
+        return g.price, g.delta
+
+    v, d = call(prices[t], dte / 252.0)
+    shares = mult * d
+    pnl = -mult * 0.5 * (spread_frac * v + 0.04)
+    held = shares * prices[t] - mult * v
+    for s in range(t + 1, t + dte + 1):
+        v, d = call(prices[s], (t + dte - s) / 252.0)
+        pnl += shares * prices[s] - mult * v - held
+        pnl -= abs(mult * d - shares) * prices[s] * hedge_bps
+        shares = mult * d
+        held = shares * prices[s] - mult * v
+    return pnl
+
+
+def test_one_trade_matches_the_ledger_in_and_out_of_the_money():
+    path = _zigzag(40)
+    t = 3
+    itm_K, otm_K = round(path[t + DTE] * 0.97, 2), round(path[t] * 1.06, 2)
+    assert path[t + DTE] > itm_K and path[t + DTE] < otm_K
+    for K in (itm_K, otm_K):
+        for mult in (100, 10):
+            for bps, spr in ((5e-4, 0.015), (2e-3, 0.0), (0.0, 0.03)):
+                got = _realize_short_call(path, t, DTE, K, 0.22, R, Q, bps, spr, mult)
+                want = _oracle_short_call(path, t, DTE, K, 0.22, R, Q, bps, spr, mult)
+                assert abs(got - want) < 1e-9, (K, mult, bps, spr, got, want)
+
+
+def test_an_assigned_call_ends_holding_the_full_hedge():
+    """In the money at expiry the short call is covered by 100 shares; getting
+    there from the last delta is a trade, and it is charged. Out of the money the
+    shares are sold. Either way the last bar charges |final - previous| shares."""
+    path = _zigzag(40)
+    t, K = 3, round(path[3 + DTE] * 0.97, 2)
+    with_cost = _realize_short_call(path, t, DTE, K, 0.22, R, Q, 1e-2, 0.0)
+    no_cost = _realize_short_call(path, t, DTE, K, 0.22, R, Q, 0.0, 0.0)
+    d_last = pricing.greeks(path[t + DTE - 1], K, 1 / 252.0, R, Q, 0.22, "call").delta
+    last_trade = abs(100 * 1.0 - 100 * d_last) * path[t + DTE] * 1e-2
+    # deep in the money the last delta is near 1, so topping up to 100 shares is
+    # cheap and selling them all would not be: the two are far apart
+    assert d_last > 0.99 and 100 * d_last * path[t + DTE] * 1e-2 > 50 * last_trade
+    churn = sum(abs(100 * pricing.greeks(path[s], K, (t + DTE - s) / 252.0, R, Q, 0.22,
+                                         "call").delta
+                    - 100 * pricing.greeks(path[s - 1], K, (t + DTE - s + 1) / 252.0,
+                                           R, Q, 0.22, "call").delta) * path[s] * 1e-2
+                for s in range(t + 1, t + DTE))
+    assert abs((no_cost - with_cost) - (churn + last_trade)) < 1e-9
+
+
+# --------------------------------------------------------------------------
+# 8. which quotes can be candidates at all
+# --------------------------------------------------------------------------
+
+def _board(spec, *, iv=0.22):
+    """chain/supply from [(spot multiplier, kind, extra expiry days, share, mid)].
+
+    Spot is rounded to the cent and a multiplier of 1.0 is a strike EXACTLY at
+    spot, so the at-the-money boundary can be tested. `mid=None` prices the quote
+    at `iv`; a number overrides it."""
+    total = sum(sh for *_, sh, _ in spec) or 1.0
+
+    def chain_at(t, trailing):
+        spot = round(trailing[-1], 2)
+        quotes = []
+        for m, kind, extra, _, mid in spec:
+            K = round(spot * m, 2)
+            px = mid if mid is not None else pricing.price(
+                spot, K, (DTE + extra) / 365.0, R, Q, iv, kind)
+            quotes.append(OptionQuote(DTE + extra, K, kind, px, px))
+        asof = (BASE_DAY + datetime.timedelta(days=t)).isoformat()
+        return OptionChain("B", spot, R, Q, quotes, asof=asof)
+
+    def supply_at(t, trailing):
+        spot = round(trailing[-1], 2)
+        exp = (BASE_DAY + datetime.timedelta(days=t + DTE)).isoformat()
+        return [SupplyBucket(exp, round(spot * m, 2), kind, 1.0, sh / total * 1e9,
+                             ["QQQI"]) for m, kind, _, sh, _ in spec if sh > 0]
+
+    return chain_at, supply_at
+
+
+CROWDED = (1.08, "call", 0, 1.0, None)
+CONTROL = (1.05, "call", 0, 0.0, None)
+
+
+def _pairs(spec, **kw):
+    kw = dict(dict(dte=DTE, warmup=WARMUP, min_pairs=1, max_moneyness_gap=1.0), **kw)
+    return run_crowding_backtest(PRICES, *_board(spec), **kw)
+
+
+def test_only_otm_calls_at_this_expiry_are_candidates():
+    """Each trap is the only possible control on its board, and the moneyness cap
+    is opened wide, so the date pairs if and only if the trap is admitted. The same
+    board with a real control added does pair, so the skip is the filter's doing."""
+    traps = {"another expiry": (1.06, "call", 30, 0.0, None),
+             "in the money": (0.97, "call", 0, 0.0, None),
+             "at the money": (1.00, "call", 0, 0.0, None),
+             "no solvable vol": (1.05, "call", 0, 0.0, 50.0)}
+    for name, trap in traps.items():
+        res = _pairs([CROWDED, trap])
+        assert res.n_pairs == 0, (name, res.pairs[:1])
+        assert set(res.skipped) == {"no_uncrowded_strike"}, (name, res.skipped)
+    res = _pairs([CROWDED, CONTROL])
+    assert res.n_pairs > 30 and not res.skipped
+
+
+def test_the_crowding_threshold_includes_its_boundary():
+    """3 of 10 parts of the mapped supply is exactly 0.30: crowded."""
+    far = (1.50, "call", 0, 0.7, None)                  # supply off the board
+    res = _pairs([(1.08, "call", 0, 0.3, None), CONTROL, far])
+    assert res.n_pairs > 30, res.skipped
+    assert all(p["crowded_share"] == 0.3 for p in res.pairs)
+
+
+def test_the_uncrowded_cap_includes_its_boundary():
+    """5 of 100 parts is exactly 0.05: still a control."""
+    res = _pairs([(1.08, "call", 0, 0.95, None), (1.05, "call", 0, 0.05, None)])
+    assert res.n_pairs > 30, res.skipped
+
+
+def test_the_crowded_strike_is_never_its_own_control():
+    """With the uncrowded cap raised to 1.0 the crowded strike qualifies as
+    'uncrowded' too, and at a moneyness gap of zero it is the nearest. Pairing a
+    strike with itself is a difference of exactly zero, every time."""
+    res = _pairs([CROWDED, CONTROL], uncrowded_max=1.0)
+    assert res.n_pairs > 30
+    assert all(p["uncrowded_strike"] != p["crowded_strike"] for p in res.pairs)
+    assert all(p["diff"] != 0.0 for p in res.pairs)
+
+
+def test_the_moneyness_cap_includes_its_boundary():
+    """One decision date, and the cap set to that date's gap EXACTLY: comparable."""
+    path = PRICES[:WARMUP + DTE + 1]
+    chain_at, supply_at = _board([CROWDED, CONTROL])
+    ch = chain_at(WARMUP, path[:WARMUP + 1])
+    kc, ku = (q.strike for q in ch.quotes)
+    gap = abs(math.log(ku / kc))
+    res = run_crowding_backtest(path, chain_at, supply_at, dte=DTE, warmup=WARMUP,
+                                min_pairs=1, max_moneyness_gap=gap)
+    assert res.n_pairs == 1, res.skipped
+    res = run_crowding_backtest(path, chain_at, supply_at, dte=DTE, warmup=WARMUP,
+                                min_pairs=1, max_moneyness_gap=gap * 0.999999)
+    assert res.n_pairs == 0 and res.skipped == {"no_comparable_strike": 1}
+
+
+# --------------------------------------------------------------------------
+# 9. the statistics and the verdict, on differences we choose
+#
+# The P&L function is substituted so each pair's difference is set by the test.
+# That is the only way to put the t-stat exactly on its threshold, the pair count
+# exactly on its minimum, or the spread of differences inside floating-point noise.
+# --------------------------------------------------------------------------
+
+import statistics
+
+from engine import crowding_backtest as cb
+
+
+def _with_diffs(diffs, **kw):
+    """Run on a board that pairs every date, with crowded-leg P&L = diffs[i] and
+    control-leg P&L = 0, so pair i's difference is diffs[i] exactly."""
+    vals = iter([v for d in diffs for v in (d, 0.0)])
+    real = cb._realize_short_call
+    cb._realize_short_call = lambda *a, **k: next(vals)
+    try:
+        n = len(diffs)
+        path = PRICES[:WARMUP + n * DTE + 1]
+        kw = dict(dict(dte=DTE, warmup=WARMUP, min_pairs=1), **kw)
+        return run_crowding_backtest(path, *_board([CROWDED, CONTROL]), **kw)
+    finally:
+        cb._realize_short_call = real
+
+
+def test_the_board_pairs_every_date_so_the_substitution_is_exact():
+    res = _with_diffs([3.0, -1.0, 2.0])
+    assert [p["diff"] for p in res.pairs] == [3.0, -1.0, 2.0]
+    assert res.mean_crowded == 4.0 / 3 and res.mean_uncrowded == 0.0
+
+
+def test_the_t_stat_is_the_paired_sample_t():
+    d = [12.0, -3.5, 8.25, 4.0, -1.0, 6.5, 9.0]
+    res = _with_diffs(d)
+    want = statistics.mean(d) / (statistics.stdev(d) / math.sqrt(len(d)))
+    assert abs(res.t_stat - want) < 1e-12, (res.t_stat, want)
+
+
+def test_differences_equal_up_to_rounding_have_no_t():
+    """Seven copies of 1.0 and one of 1.0 + 4 ulp: the spread is pure float noise,
+    and a t-stat of ~10^15 from it would be read as certainty."""
+    res = _with_diffs([1.0] * 7 + [1.0 + 4 * 2.0 ** -52])
+    assert res.t_stat == 0.0
+
+
+def test_a_tie_is_not_a_win():
+    res = _with_diffs([0.0, 0.0, 1.0, -1.0])
+    assert res.win_rate_diff == 0.25
+
+
+def test_the_verdict_boundaries():
+    d = [5.0, 7.0, 6.0, 8.0, 4.0]
+    t = _with_diffs(d).t_stat
+    assert t > 2
+    at_min = _with_diffs(d, min_pairs=5)
+    assert not at_min.verdict.startswith("NOT ENOUGH"), at_min.verdict
+    assert _with_diffs(d, min_pairs=6).verdict.startswith("NOT ENOUGH")
+    at_t = _with_diffs(d, t_thresh=t)
+    assert at_t.verdict.startswith("CROWDED IS BETTER"), at_t.verdict
+    assert _with_diffs(d, t_thresh=t * 1.000001).verdict.startswith("NO SIGNIFICANT")
+    assert _with_diffs([-x for x in d]).verdict.startswith("CROWDED IS WORSE")
+
+
 def _run_all():
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failed = 0

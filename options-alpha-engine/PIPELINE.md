@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 50 test files · **773 tests, all green** · pure stdlib, no
+**Scale:** 50 test files · **786 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -832,6 +832,31 @@ skipped as `no_atm`; a chain too thin for the model-free vol is counted as
 `bad_chain`. **31/31**, no bug found in the engine -- it was right, and now that is
 shown rather than assumed.
 
+### 2.7o The crowding study's boundaries and statistics were untested
+
+`engine/crowding_backtest.py` pairs a crowded and an uncrowded OTM call on each date
+and reports the paired t-stat. Its tests already proved it finds an injected effect
+in both directions and reports nothing on the null; the first mutation sweep still
+scored **23/43**. What slipped through:
+
+* **the trade's amount, not its sign** -- the entry fee dropped or the whole spread
+  charged, the expiry bar unmarked, an assigned call left with no shares, the
+  rebalance charge allowed negative, the hedge sized at 100 shares whatever the
+  contract multiplier. Now pinned by a positions-and-cash ledger, in and out of the
+  money, at two multipliers and three cost settings.
+* **which quotes may be candidates** -- another expiry, an in-the-money call, a call
+  struck exactly at spot, and a quote no vol can explain were all admissible. Each
+  is now the only possible control on its own board, with the moneyness cap opened
+  wide, so the date pairs if and only if the trap gets in.
+* **every boundary** -- a share of exactly 0.30 is crowded, exactly 0.05 is a
+  control, a gap exactly at the cap is comparable, a strike is never its own control.
+* **the statistics** -- the leg P&L is substituted so each pair's difference is
+  chosen by the test: the t-stat equals the paired sample t (n−1), differences equal
+  up to 4 ulp give t = 0 rather than 10^15, a tie is not a win, and the verdict
+  flips exactly at `min_pairs` and at `t_thresh`.
+
+**43/43**, no engine bug found.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1116,7 +1141,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 773 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done      # 786 tests, 50 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second
