@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 50 test files · **762 tests, all green** · pure stdlib, no
+**Scale:** 50 test files · **773 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -805,6 +805,33 @@ occurred in 240 grid scenarios plus 600 gaussian ones.
 
 ---
 
+### 2.7n The signal's walk-forward never checked what a trade earned
+
+`engine/signal_backtest.py` decides whether the P-vs-Q signal adds anything: it
+runs a book that sells only when the chain is rich and the regime clear against an
+always-sell baseline, and the signal's value is the gap between them. Its first
+mutation sweep scored **6/31**. The seven existing tests counted which periods
+traded; none looked at a P&L. So the 252-day clock (either half), the sign of the
+option mark and of the hedge, the entry cost, the rebalance charge, the expiry bar,
+the bar two consecutive trades share, the strike sold, the quote kind priced, and
+the whole `event_at` veto could each be broken and the suite stayed green.
+
+**The fix is an independent ledger.** One hedged short straddle is re-derived as
+positions and cash -- change in (shares × price − straddle value) less the share
+trade -- rather than the engine's option-mark-plus-hedge sum, and is itself checked
+against the telescoped total (premium kept − intrinsic owed + hedge gains − costs)
+before being trusted. The fixture is built so each defect moves the number: a ±1%
+zigzag (constant realised vol, so the regime gate never fires, and the hedge
+re-sizes both ways every bar), spot 101.3 on a 5-wide grid (the ATM strike is not
+spot), puts listed first (the ATM quote is a put), and a decoy expiry with a strike
+AT spot priced at 90% vol. Every bar of the always-sell book matches the ledger.
+
+Also pinned: the event veto binds the baseline too; "rich" is strictly above
+`min_vrp` and measured in variance, not vol; an ATM quote no vol can explain is
+skipped as `no_atm`; a chain too thin for the model-free vol is counted as
+`bad_chain`. **31/31**, no bug found in the engine -- it was right, and now that is
+shown rather than assumed.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1089,7 +1116,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 762 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done      # 773 tests, 50 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second
