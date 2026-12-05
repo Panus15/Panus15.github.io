@@ -583,6 +583,337 @@ def test_every_computed_payload_field_reaches_the_page():
         f"while still printing the superseded one is actively misleading.")
 
 
+# --------------------------------------------------------------------------
+# The book and the panel, against a hand-run protocol
+#
+# Everything above runs the real RRG on simulated worlds and judges the OUTCOME:
+# the signal world separates from the null, costs bite, the control is
+# calibrated. That cannot see a defect that leaves the outcome looking plausible
+# -- a short leg summed instead of subtracted on a few dates, a placebo that pays
+# its own churn, the wrong draw reported, a skipped date counted. So here the map
+# is SUBSTITUTED: six symbols, a ranking and a quadrant chosen per date, simple
+# deterministic prices, and every period of the book and every bucket of the
+# panel recomputed by hand from the written protocol.
+# --------------------------------------------------------------------------
+
+from engine import backtest
+from models.rotation import RotationPoint
+
+SIX = ["A", "B", "C", "D", "E", "F"]
+N6, WARM6, H6 = 60, 10, 5
+
+
+def _six_prices():
+    px = {s: [100.0 * (1 + 0.001 * (j + 1) * i) * (1 + 0.02 * math.sin(0.7 * i + j))
+              for i in range(N6)] for j, s in enumerate(SIX)}
+    bench = [100.0 * (1 + 0.0005 * i) for i in range(N6)]
+    return px, bench
+
+
+def _score(t, s):
+    return math.sin(0.37 * t + 1.3 * SIX.index(s))
+
+
+def _quad(t, s):
+    if (t, s) == (WARM6, "A"):
+        return IMPROVING                       # the only Improving observation
+    return LEADING if _score(t, s) > 0.3 else LAGGING if _score(t, s) < -0.3 \
+        else WEAKENING
+
+
+def _stub_map(thin_at=None, empty_at=None):
+    def rmap(prices_by_symbol, benchmark, **kw):
+        t = len(benchmark) - 1
+        assert all(len(p) == t + 1 for p in prices_by_symbol.values())
+        if t == empty_at:
+            return []
+        syms = SIX[:3] if t == thin_at else SIX
+        return [RotationPoint(s, s, 100.0 + _score(t, s), 100.0, _quad(t, s))
+                for s in syms]
+    return rmap
+
+
+def _with_map(rmap, fn, *a, **kw):
+    real = rbt.rotation_map
+    rbt.rotation_map = rmap
+    try:
+        return fn(*a, **kw)
+    finally:
+        rbt.rotation_map = real
+
+
+def _protocol(px, bench, *, k=2, cost_bps=10.0, seed=0, draws=1, thin_at=None):
+    """The book as PREREGISTRATION and the docstring describe it, by hand."""
+    full = 4.0 * k * cost_bps / 10_000.0 / (2.0 * k)
+    rng = random.Random(seed)
+    prev_l, prev_s = set(), set()
+    rets, turns, ts = [], [], []
+    draw_rets = [[] for _ in range(draws)]
+    t = WARM6
+    while t + H6 < N6:
+        syms = SIX[:3] if t == thin_at else SIX
+        bad = bench[t] <= 0 or any(px[s][t] <= 0 for s in syms)
+        if len(syms) >= 2 * k and not bad:
+            order = sorted(syms, key=lambda s: -_score(t, s))
+            L, S = order[:k], order[-k:]
+            f = {s: px[s][t + H6] / px[s][t] - bench[t + H6] / bench[t] for s in syms}
+
+            def book(l, sh, c):
+                return (sum(f[x] for x in l) / k - sum(f[x] for x in sh) / k) / 2.0 - c
+            turn = (len(set(L) - prev_l) + len(set(S) - prev_s)) / (2.0 * k)
+            rets.append(book(L, S, full * turn))
+            turns.append(turn)
+            ts.append(t)
+            prev_l, prev_s = set(L), set(S)
+            pool = list(syms)
+            for d in range(draws):
+                rng.shuffle(pool)
+                draw_rets[d].append(book(pool[:k], pool[-k:], full * turn))
+        t += H6
+    return rets, turns, ts, draw_rets
+
+
+def _run6(px, bench, rmap=None, **kw):
+    kw = dict(dict(window=5, mom_lag=1, horizon=H6, warmup=WARM6, k=2), **kw)
+    return _with_map(rmap or _stub_map(), run_rotation_backtest, px, bench, **kw)
+
+
+def _close(a, b):
+    return len(a) == len(b) and all(abs(x - y) < 1e-15 for x, y in zip(a, b))
+
+
+def test_the_fixture_has_partial_turnover():
+    rets, turns, ts, _ = _protocol(*_six_prices())
+    assert len(rets) == 9 and turns[0] == 1.0
+    assert any(0.0 < x < 1.0 for x in turns[1:]) and 0.0 in turns[1:] or \
+        any(0.0 < x < 1.0 for x in turns[1:]), turns
+
+
+def test_every_period_of_the_book_matches_the_protocol():
+    px, bench = _six_prices()
+    for bps, seed, draws in ((10.0, 0, 1), (25.0, 7, 3), (0.0, 3, 5)):
+        res = _run6(px, bench, cost_bps=bps, placebo_seed=seed, placebo_draws=draws)
+        rets, turns, ts, dr = _protocol(px, bench, cost_bps=bps, seed=seed, draws=draws)
+        assert _close(res.period_returns, rets), (bps, res.period_returns, rets)
+        assert [p["t"] for p in res.picks] == ts
+        assert res.n_rebalances == len(rets)
+        assert abs(res.mean_turnover - sum(turns) / len(turns)) < 1e-15
+        assert res.cost_per_rebalance == 4.0 * 2 * bps / 10_000.0 / 4.0
+        # draw 0 is THE placebo; every draw contributes a total to the null
+        assert _close(res.placebo_returns, dr[0])
+        assert _close(res.placebo_totals, [sum(d) for d in dr])
+        ref = backtest.run_backtest([x * 100_000.0 for x in rets])
+        assert _close(res.metrics.equity_curve, ref.equity_curve)
+
+
+def test_the_reported_placebo_is_the_first_draw_not_the_last():
+    px, bench = _six_prices()
+    res = _run6(px, bench, placebo_seed=1, placebo_draws=4)
+    dr = _protocol(px, bench, seed=1, draws=4)[3]
+    assert dr[0] != dr[-1]
+    assert _close(res.placebo_returns, dr[0])
+
+
+def test_zero_draws_still_runs_one_shuffle():
+    """`placebo_draws=0` with a seed is a request for a placebo, not for none."""
+    px, bench = _six_prices()
+    res = _run6(px, bench, placebo_seed=0, placebo_draws=0)
+    assert res.placebo is not None and len(res.placebo_totals) == 1
+    assert _close(res.placebo_returns, _protocol(px, bench, draws=1)[3][0])
+    none = _run6(px, bench, placebo_seed=None)
+    assert none.placebo is None and none.placebo_totals == []
+
+
+def test_a_board_too_thin_for_both_books_is_skipped():
+    """Three symbols cannot fill two longs AND two shorts without overlap."""
+    px, bench = _six_prices()
+    res = _run6(px, bench, rmap=_stub_map(thin_at=WARM6 + 2 * H6))
+    rets, _, ts, _ = _protocol(px, bench, thin_at=WARM6 + 2 * H6)
+    assert WARM6 + 2 * H6 not in ts and len(ts) == 8
+    assert _close(res.period_returns, rets)
+
+
+def test_a_date_with_an_unusable_price_is_skipped():
+    for where in ("C", "bench"):
+        px, bench = _six_prices()
+        t_bad = WARM6 + 3 * H6
+        if where == "bench":
+            bench[t_bad] = 0.0
+        else:
+            px["C"][t_bad] = 0.0
+        res = _run6(px, bench)
+        rets, _, ts, _ = _protocol(px, bench)
+        assert t_bad not in ts and len(ts) == 8, where
+        assert _close(res.period_returns, rets), where
+
+
+def test_excess_is_refused_past_either_series():
+    px, bench = [100.0, 101.0, 103.0], [100.0, 100.5]
+    assert rbt._excess(px, bench, 0, 2) is None          # benchmark too short
+    assert rbt._excess(bench, px, 0, 2) is None          # symbol too short
+    assert rbt._excess(px, [100.0, 0.0, 99.0], 1, 1) is None
+    assert rbt._excess([100.0, 0.0, 99.0], px, 1, 1) is None
+    assert rbt._excess(px, [100.0, 100.5, 102.0], 0, 2) == 1.03 - 1.02
+
+
+def test_the_edge_interval_is_on_the_paired_difference():
+    """Book minus placebo is a constant 1% here, so every resample of the paired
+    difference is 1%. Resampling the book alone would spread it from -10% to +12%."""
+    book = [0.12, -0.10, 0.05, 0.11, -0.08, 0.02, 0.09, -0.04]
+    fake = [x - 0.01 for x in book]
+    r = RotationBacktestResult(metrics=_Curve(0.1), n_rebalances=len(book),
+                               period_returns=book, placebo_returns=fake,
+                               placebo=_Curve(0.0))
+    iv = r.edge_interval(n_boot=200)
+    assert abs(iv.lo - 0.01) < 1e-12 and abs(iv.hi - 0.01) < 1e-12, (iv.lo, iv.hi)
+    assert r.edge_interval(n_boot=50) is not None
+    assert RotationBacktestResult(metrics=_Curve(0.1), n_rebalances=1,
+                                  period_returns=[0.1], placebo_returns=[0.0],
+                                  placebo=_Curve(0.0)).edge_interval() is None
+
+
+def test_the_book_verdict_boundaries():
+    def v(real, n=60, fake=0.0, totals=None):
+        return RotationBacktestResult(metrics=_Curve(real), n_rebalances=n,
+                                      placebo=_Curve(fake),
+                                      placebo_totals=totals or []).verdict()
+    assert v(0.4, n=11).startswith("NOT ENOUGH DATA")
+    assert not v(0.4, n=12, totals=[-1.0] * 99).startswith("NOT ENOUGH DATA")
+    assert v(0.0, totals=[-1.0] * 99).startswith("NO EDGE"), "a flat book has no edge"
+    # one shuffle, no null: the placebo earning half the book already rejects it
+    assert v(0.4, fake=0.2).startswith("REJECTED BY THE PLACEBO")
+    assert not v(0.4, fake=0.19).startswith("REJECTED")
+    # p just over 10% is chance; at 10% exactly it is not
+    assert v(0.4, totals=[1.0] * 21 + [-1.0] * 178).startswith("INDISTINGUISHABLE")
+    assert not v(0.4, totals=[1.0] * 19 + [-1.0] * 180).startswith("INDISTINGUISHABLE")
+
+
+# --- the panel ------------------------------------------------------------
+
+def _panel_protocol(px, bench, empty_at=None):
+    buckets = {q: [] for q in (LEADING, WEAKENING, LAGGING, IMPROVING)}
+    dates, t = 0, WARM6
+    while t + H6 < N6:
+        if t != empty_at:
+            dates += 1
+            for s in SIX:
+                if px[s][t] > 0 and bench[t] > 0:
+                    buckets[_quad(t, s)].append(
+                        px[s][t + H6] / px[s][t] - bench[t + H6] / bench[t])
+        t += H6
+    return buckets, dates
+
+
+def _panel6(px, bench, empty_at=None, **kw):
+    kw = dict(dict(window=5, mom_lag=1, horizon=H6, warmup=WARM6), **kw)
+    return _with_map(_stub_map(empty_at=empty_at), quadrant_panel, px, bench, **kw)
+
+
+def test_every_bucket_of_the_panel_matches_the_protocol():
+    import statistics
+    px, bench = _six_prices()
+    panel = _panel6(px, bench, empty_at=WARM6 + H6)
+    buckets, dates = _panel_protocol(px, bench, empty_at=WARM6 + H6)
+    assert panel.n_dates == dates == 8, "a date the map left empty is not a date"
+    for q, vals in buckets.items():
+        st = panel.stats[q]
+        assert st["n"] == len(vals)
+        assert abs(st["mean"] - statistics.mean(vals)) < 1e-15
+        if len(vals) == 1:
+            assert st["sd"] == 0.0 and st["t"] == 0.0, q
+            continue
+        sd = statistics.stdev(vals)
+        assert abs(st["sd"] - sd) < 1e-15, q
+        assert abs(st["t"] - statistics.mean(vals) / (sd / math.sqrt(len(vals)))) < 1e-9
+    assert len(buckets[IMPROVING]) == 1
+
+
+def test_identical_returns_in_a_bucket_have_no_t():
+    """Six symbols on one price series, one date, one quadrant: six equal forward
+    returns. Their mean is off by an ulp, so the computed sd is ~1e-17, not 0, and
+    a t of ~10^16 from that would be read as certainty."""
+    # 6.97% a bar is chosen, not natural: most growth rates give a mean that
+    # rounds back to the value exactly, and this one does not
+    one = [100.0 * 1.0697 ** i for i in range(N6)]
+    px = {s: list(one) for s in SIX}
+    bench = [100.0] * N6
+
+    def rmap(prices_by_symbol, benchmark, **kw):
+        t = len(benchmark) - 1
+        return ([RotationPoint(s, s, 100.0, 100.0, WEAKENING) for s in SIX]
+                if t == WARM6 else [])
+    panel = _with_map(rmap, quadrant_panel, px, bench, window=5, mom_lag=1,
+                      horizon=H6, warmup=WARM6)
+    st = panel.stats[WEAKENING]
+    assert st["n"] == 6 and 0.0 < st["sd"] < 1e-12, st
+    assert st["t"] == 0.0
+
+
+def test_the_panel_never_sees_past_its_date():
+    px, bench = _six_prices()
+    seen = []
+
+    def rmap(prices_by_symbol, benchmark, **kw):
+        seen.append(len(benchmark))
+        for s, p in prices_by_symbol.items():
+            assert p == px[s][:len(benchmark)]
+        return []
+    _with_map(rmap, quadrant_panel, px, bench, window=5, mom_lag=1, horizon=H6,
+              warmup=WARM6)
+    assert seen == list(range(WARM6 + 1, N6 - H6 + 1, H6))
+
+
+class _FixedT(QuadrantPanel):
+    """A panel whose (spread, t) is set directly, to sit a boundary exactly."""
+    def __init__(self, spread, t):
+        super().__init__(stats={"Leading": {"n": 99, "mean": spread, "sd": 1, "t": 0},
+                                "Lagging": {"n": 99, "mean": 0.0, "sd": 1, "t": 0}})
+        self._st = (spread, t)
+
+    def spread_t(self):
+        return self._st
+
+
+def test_the_panel_boundaries():
+    lead = {"n": 30, "mean": 0.02, "sd": 0.05, "t": 0.0}
+    lag = {"n": 30, "mean": -0.01, "sd": 0.04, "t": 0.0}
+    p = QuadrantPanel(stats={"Leading": lead, "Lagging": lag}, min_obs=30)
+    spread, t = p.spread_t()
+    assert spread == 0.03
+    assert abs(t - 0.03 / math.sqrt(0.05 ** 2 / 30 + 0.04 ** 2 / 30)) < 1e-12
+    assert not p.verdict().startswith("NOT ENOUGH DATA")
+    thin = QuadrantPanel(stats={"Leading": lead, "Lagging": lag}, min_obs=31)
+    assert thin.spread_t() is None and thin.verdict().startswith("NOT ENOUGH DATA")
+    # |t| exactly at the threshold is significant
+    at = QuadrantPanel(stats={"Leading": lead, "Lagging": lag}, min_obs=30, t_thresh=t)
+    assert at.verdict().startswith("LEADING BEATS LAGGING"), at.verdict()
+    flip = QuadrantPanel(stats={"Leading": lag, "Lagging": lead}, min_obs=30,
+                         t_thresh=abs(t))
+    assert flip.verdict().startswith("THE CHART IS INVERTED"), flip.verdict()
+
+
+def test_the_preregistered_boundaries():
+    strong = _FixedT(0.01, 2.0)                      # |t| exactly 2: passes
+    assert preregistered_verdict(strong, _book(0.40, 0.05))["panel_passed"]
+    assert not preregistered_verdict(_FixedT(-0.01, -3.0),
+                                     _book(0.40, 0.05))["panel_passed"]
+    # the placebo exactly at half the book does NOT beat it by 2x
+    assert not preregistered_verdict(strong, _book(0.40, 0.20))["book_passed"]
+    assert preregistered_verdict(strong, _book(0.40, 0.19))["book_passed"]
+    # p exactly 10% passes: 20 of 200 = (1 + 19) / (1 + 199)
+    edge = RotationBacktestResult(metrics=_Curve(0.40), n_rebalances=91,
+                                  placebo=_Curve(0.05),
+                                  placebo_totals=[1.0] * 19 + [-1.0] * 180)
+    assert edge.permutation_p() == 0.10
+    assert preregistered_verdict(strong, edge)["book_passed"]
+    assert not preregistered_verdict(strong, _book(0.40, 0.05, p=0.5))["book_passed"]
+    assert not preregistered_verdict(strong, _book(0.0, -0.5))["book_passed"]
+    assert not preregistered_verdict(strong, _book(0.40, 0.05, n=11))["book_passed"]
+    assert preregistered_verdict(strong, _book(0.40, 0.05, n=12))["book_passed"]
+    half = preregistered_verdict(_FixedT(0.01, 1.0), _book(0.40, 0.05))
+    assert half["book_passed"] and not half["passed"]
+
+
 def _run_all():
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     failed = 0

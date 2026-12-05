@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 50 test files · **785 tests, all green** · pure stdlib, no
+**Scale:** 50 test files · **799 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -857,6 +857,28 @@ scored **23/43**. What slipped through:
 
 **43/43**, no engine bug found.
 
+### 2.7p The rotation study, recomputed by hand from its protocol
+
+`engine/rotation_backtest.py` answers the pre-registered §2.1 question, and the
+recorded answer is NO. Its tests judged OUTCOMES on simulated worlds -- the signal
+world separates from the null, the control is calibrated, costs bite -- which
+cannot see a defect that leaves the outcome looking plausible. So the RRG map is
+substituted with a stub (six symbols, a ranking and a quadrant chosen per date)
+and the book and the panel are recomputed period by period from the written
+protocol: long top-k, short bottom-k, halved; cost only on the legs that change;
+every placebo draw shuffled from the same RNG stream and charged the REAL book's
+cost; draw 0 reported; a thin board, a zero price or a zero benchmark skips the
+date. The panel's buckets match `statistics.mean`/`stdev`, a one-observation
+bucket has t = 0, six equal returns whose mean is an ulp off give t = 0 rather than
+10^16, and the panel never sees past its date.
+
+Every boundary is pinned where it sits: 11 vs 12 rebalances, a flat book is NO
+EDGE, the one-shuffle placebo at exactly half the book rejects it, p of exactly
+10% passes, |t| exactly 2 passes, the placebo exactly at half the book does not.
+**51/51.** The sweep's baseline against the old tests was not measured cleanly
+(the first run overlapped with editing the test file), so no before-number is
+claimed. No engine bug found.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1141,7 +1163,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 785 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done      # 799 tests, 50 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second
