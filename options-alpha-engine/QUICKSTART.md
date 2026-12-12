@@ -52,7 +52,7 @@ command that starts the clock, because an invisible clock is one nobody winds.
 cd options-alpha-engine
 python3 demo.py                     # full loop on synthetic data
 python3 -m tools.check_offline      # prove no test needs a network
-for t in tests/test_*.py; do python3 "$t"; done   # 808 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done   # 842 tests, 51 files
 ```
 
 ## 1. Test on REAL options (run where outbound network is open)
@@ -149,7 +149,7 @@ threshold, and it cannot see earnings: check the date yourself before you buy.
 
 Double-click `UPDATE.bat` in the `options-alpha-engine` folder. It downloads
 this branch, copies only the code folders (`engine models tools tests mutation
-docs`) and the top-level `*.md *.py *.txt START.bat UPDATE.bat`, and never
+docs tradingview`) and the top-level `*.md *.py *.txt START.bat UPDATE.bat`, and never
 deletes anything — `btc.jsonl`, `daily.log`, `daily-job.bat`, `dashboard.html`,
 `prices\` and `holdings\` are left exactly as they were, so the scheduled job
 keeps appending to the same ledger. It then checks the new code imports and
@@ -159,6 +159,27 @@ If the scheduled job was installed before a fix to its wrapper, rewrite the
 wrapper (no Administrator needed; the existing task already points at it):
 
     python -m tools.daily install --ledger btc.jsonl --holdings= --dashboard dashboard.html
+
+## 1e. Chart signals: AI Agent Lens on BTC / ETH / SOL 4h (or your FX file)
+
+`tradingview/ai-agent-lens/ai-agent-lens.pine` is the open-source TradingView
+indicator (MIT, by roan-maverick) that scores LONG and SHORT 0-100 on every
+closed candle and draws an entry, an ATR stop and 1.5R/3R targets. Paste it into
+TradingView's Pine Editor to see it on a chart. `engine/lens.py` is a
+line-for-line Python port of its score and setup rules, so the same signals can
+be produced from Deribit's keyless candles and TESTED:
+
+    python -m tools.lens now --account 1000 --risk-pct 1   # LONG / SHORT / HOLD / WAIT
+    python -m tools.lens backtest                         # 2 years, costs, vs random entries
+    python -m tools.lens forward                          # only setups after 2026-12-12
+    python -m tools.lens now --csv EURUSD_H4.csv --name EURUSD --cost-bps 1.5
+
+Every `now` card ends with what the rule has done on that symbol's own history,
+after costs, and how often random entries in the same direction did as well. A
+history PASS is a hypothesis: on 12 seeded random walks, one passed. Only the
+`forward` report, on candles that closed after the rule was frozen, can show an
+edge -- and it needs 30 trades. Step-by-step Thai setup:
+`tradingview/SETUP_TH.md`.
 
 ## 2. What to look at (and not fool yourself)
 

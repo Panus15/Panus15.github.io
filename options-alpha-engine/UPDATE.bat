@@ -61,7 +61,7 @@ if not exist "%SRC%\engine\pricing.py" goto badsrc
 
 echo   [3/3] copying code ...
 set "FAILED="
-for %%F in (engine models tools tests mutation docs) do (
+for %%F in (engine models tools tests mutation docs tradingview) do (
     robocopy "%SRC%\%%F" "%DEST%\%%F" /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP >nul
     if errorlevel 8 set "FAILED=1"
 )

@@ -89,7 +89,8 @@ def test_it_never_deletes_from_the_users_folder():
 
 def test_it_copies_exactly_the_code_folders_that_exist():
     dirs = _code_dirs()
-    assert sorted(dirs) == sorted(["engine", "models", "tools", "tests", "mutation", "docs"])
+    assert sorted(dirs) == sorted(["engine", "models", "tools", "tests", "mutation", "docs",
+                                  "tradingview"])
     tracked_dirs = {p.split("/")[0] for p in _tracked() if "/" in p}
     assert set(dirs) == tracked_dirs, (set(dirs) ^ tracked_dirs)
 

@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 50 test files · **808 tests, all green** · pure stdlib, no
+**Scale:** 51 test files · **842 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -904,6 +904,20 @@ the same day.
 Also fixed in passing: a rotation test fixture relied on float rounding that
 Python 3.12+ removed (`sum` became compensated); it now holds on 3.11 and 3.13.
 
+#### 2.7r AI Agent Lens, ported and tested (`engine/lens.py`, `tools/lens.py`)
+
+The open-source AI Agent Lens TradingView indicator (MIT, roan-maverick) is
+vendored unchanged in `tradingview/ai-agent-lens/` with its SHA-256 pinned, and
+its score (five 20-point factors), regime and setup rules are ported line for
+line, defaults checked against the .pine inputs. `tools.lens now` turns the
+last closed Deribit 4h candle into LONG / SHORT / HOLD / WAIT with entry, ATR
+stop, 1.5R/3R targets and size; `backtest` walks every setup with a next-open
+fill, gap-through-stop fills, ambiguous candles counted as the stop, opposite
+setups reversing, and a round-turn cost, then compares the total with random
+entries in the same directions. `forward` counts only setups after the rule
+was frozen (2026-12-12). On 12 seeded random walks one passed the history test,
+which is why a history pass is reported as a hypothesis. 34 tests.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1188,7 +1202,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 808 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done      # 842 tests, 51 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second
