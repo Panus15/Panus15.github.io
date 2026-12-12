@@ -120,9 +120,11 @@ date, and its forward test starts from zero.
 <!-- SEQUENCE -->
 
 **Power, measured, not assumed.** On simulated prices with real trend regimes
-(drift +/-0.3%/day switching every ~120 days), the H2 test passes in about
-4 of 6 runs at 5%; on pure noise it passed 0 of 6. So a FAIL on real data means
-"not shown", not "proved absent".
+(drift +/-0.3%/day switching every ~120 days, 3,000 days), the H2 test passed
+11 of 26 runs at 5% -- about 4 in 10. On pure noise it passed 1 of 46 (about
+2%, inside the 5% it is allowed). So the test rarely invents an edge, but it
+misses a real one more often than it finds it: a FAIL on real data means "not
+shown", not "proved absent".
 
 ## 5. After the test
 

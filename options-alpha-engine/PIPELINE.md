@@ -930,7 +930,7 @@ long/short (H3) on an ensemble of 10/20/40/80-day signals sized to 25% vol,
 and the Lens with a 2R trailing exit (H1). Each is judged against buy & hold,
 a vol-targeted hold and a time-shifted placebo, in a fixed sequence at 5%
 (FDA 2022), so printing nine lines does not buy nine chances. Power was
-measured on simulated trend regimes (about 4 in 6 pass) and noise (0 in 6).
+measured: simulated trend regimes pass 11 of 26 runs, pure noise 1 of 46.
 19 tests, including no-look-ahead checks on every weight.
 
 ### 2.8 The volatility input, measured against a known answer
