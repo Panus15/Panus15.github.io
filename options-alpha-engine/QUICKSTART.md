@@ -52,7 +52,7 @@ command that starts the clock, because an invisible clock is one nobody winds.
 cd options-alpha-engine
 python3 demo.py                     # full loop on synthetic data
 python3 -m tools.check_offline      # prove no test needs a network
-for t in tests/test_*.py; do python3 "$t"; done   # 843 tests, 51 files
+for t in tests/test_*.py; do python3 "$t"; done   # 862 tests, 52 files
 ```
 
 ## 1. Test on REAL options (run where outbound network is open)
@@ -180,6 +180,20 @@ history PASS is a hypothesis: on 12 seeded random walks, one passed. Only the
 `forward` report, on candles that closed after the rule was frozen, can show an
 edge -- and it needs 30 trades. Step-by-step Thai setup:
 `tradingview/SETUP_TH.md`.
+
+## 1f. Trend following, the evidence-backed version (pre-registered)
+
+After AI Agent Lens lost over two years, `docs/TREND_RESEARCH.md` collects what
+the research supports -- daily-to-monthly trend, no profit cap, volatility
+sizing -- with references, and fixes three rules BEFORE seeing their results:
+
+    python -m tools.trend test       # the pre-registered test, fixed order, a few minutes
+    python -m tools.trend now --capital 10000   # today's weight per coin (0 = cash)
+    python -m tools.trend forward    # only days after 2026-12-12
+
+`test` prints buy & hold and a volatility-targeted hold beside each rule, a
+placebo p-value from time-shifted signals, and PASS / FAIL / EXPLORATORY per
+the fixed-sequence rule. Nothing passing is a valid, useful result.
 
 ## 2. What to look at (and not fool yourself)
 

@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 51 test files · **843 tests, all green** · pure stdlib, no
+**Scale:** 52 test files · **862 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -920,6 +920,19 @@ which is why a history pass is reported as a hypothesis. 35 tests. Deribit has
 no 4h resolution ("240" is a 400), so 4h candles are built from 2h ones on the
 UTC grid TradingView uses.
 
+#### 2.7s Pre-registered trend test (`engine/trend.py`, `tools/trend.py`, `docs/TREND_RESEARCH.md`)
+
+The Lens lost 31R over two years; the literature (time-series momentum, Fung &
+Hsieh's lookback-straddle view of trend following, volatility scaling) points
+at its 1.5R cap, its 4h horizon and its flat sizing. Three rules were fixed on
+2026-12-12 without access to the data: daily trend long/flat (H2) and
+long/short (H3) on an ensemble of 10/20/40/80-day signals sized to 25% vol,
+and the Lens with a 2R trailing exit (H1). Each is judged against buy & hold,
+a vol-targeted hold and a time-shifted placebo, in a fixed sequence at 5%
+(FDA 2022), so printing nine lines does not buy nine chances. Power was
+measured on simulated trend regimes (about 4 in 6 pass) and noise (0 in 6).
+19 tests, including no-look-ahead checks on every weight.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1204,7 +1217,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 843 tests, 51 files
+for t in tests/test_*.py; do python3 "$t"; done      # 862 tests, 52 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second

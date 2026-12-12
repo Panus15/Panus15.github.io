@@ -367,7 +367,7 @@ class Trade:
     entry: float              # the next candle's open
     exit_index: int | None
     exit: float | None
-    outcome: str              # target | stop | timeout | reversed | open
+    outcome: str              # target | stop | trail | timeout | reversed | open
     ambiguous: bool = False
     r_gross: float = 0.0
     r_cost: float = 0.0
@@ -378,33 +378,46 @@ class Trade:
 
 
 def resolve(candles: list, s: Setup, target: float, max_hold: int,
-            cost_bps: float) -> Trade | None:
+            cost_bps: float, trail_r: float | None = None) -> Trade | None:
     """Same conventions as fx-engine's backtest: fill at the NEXT open; a candle
     that opens through the stop fills at the open, not the stop; a candle that
     touches both levels is counted as the stop, because OHLC cannot say which
     came first. 1R is the PLANNED risk, signal close to stop -- the distance a
     trader sizes on. Cost is a round turn in basis points of the fill price.
-    Returns None when there is no next candle yet (the setup is still pending)."""
+    Returns None when there is no next candle yet (the setup is still pending).
+
+    With `trail_r`, there is no target: the stop trails the best price since
+    entry at `trail_r` x the initial risk (2R = 3 ATR with the 1.5-ATR stop, a
+    chandelier exit) and only ever tightens. It is moved after a candle closes
+    and applies from the next candle, so a candle never uses its own high to
+    set the stop that closes it. This is the "let profits run" exit that trend
+    following is built on (Fung & Hsieh 2001); a fixed 1.5R target cuts off
+    exactly the large trends that pay for the many small losses."""
     i0 = s.index + 1
     if i0 >= len(candles):
         return None
     d, stop, fill = s.direction, s.stop, candles[i0].o
     tr = Trade(s, i0, fill, None, None, "open")
+    trailing = trail_r is not None
     for j in range(i0, min(i0 + max_hold, len(candles))):
         b = candles[j]
         gapped = b.o <= stop if d > 0 else b.o >= stop
         hit_stop = b.l <= stop if d > 0 else b.h >= stop
-        hit_tgt = b.h >= target if d > 0 else b.l <= target
+        hit_tgt = (not trailing) and (b.h >= target if d > 0 else b.l <= target)
         if gapped:
             tr.exit_index, tr.exit, tr.outcome = j, b.o, "stop"
             break
         if hit_stop:
-            tr.exit_index, tr.exit, tr.outcome = j, stop, "stop"
+            moved = trailing and (stop > s.stop if d > 0 else stop < s.stop)
+            tr.exit_index, tr.exit, tr.outcome = j, stop, "trail" if moved else "stop"
             tr.ambiguous = hit_tgt
             break
         if hit_tgt:
             tr.exit_index, tr.exit, tr.outcome = j, target, "target"
             break
+        if trailing:
+            dist = trail_r * s.risk
+            stop = max(stop, b.h - dist) if d > 0 else min(stop, b.l + dist)
     else:
         last = i0 + max_hold - 1
         if last < len(candles):
@@ -422,7 +435,7 @@ def _settle(tr: Trade, j: int, px: float, outcome: str, cost_bps: float) -> None
 
 
 def walk(candles: list, sets: list, *, target_r: float = PARAMS["t1_r"],
-         max_hold: int = 30, cost_bps: float = 10.0):
+         max_hold: int = 30, cost_bps: float = 10.0, trail_r: float | None = None):
     """One position at a time, managed as the indicator does (spec section 6):
     a setup in the SAME direction as the open trade is ignored; an OPPOSITE
     setup closes it and opens the new one, both at the next candle's open.
@@ -444,7 +457,7 @@ def walk(candles: list, sets: list, *, target_r: float = PARAMS["t1_r"],
             closed.append(cur)
             cur = None
         tgt = s.entry + s.direction * target_r * s.risk
-        tr = resolve(candles, s, tgt, max_hold, cost_bps)
+        tr = resolve(candles, s, tgt, max_hold, cost_bps, trail_r)
         if tr is None:
             pending = s
         else:
@@ -529,7 +542,8 @@ class Report:
 
 def placebo(candles: list, scores: list, trades: list, *, target_r: float,
             max_hold: int, cost_bps: float, draws: int = 500, seed: int = 7,
-            p: dict = PARAMS, since: str | None = None) -> list:
+            p: dict = PARAMS, since: str | None = None,
+            trail_r: float | None = None) -> list:
     """Total R of `draws` runs that each take as many trades as the rule did,
     in the SAME directions, with the same ATR stop and R target -- but on
     candles picked at random. If the rule cannot beat that, the score is not
@@ -554,7 +568,8 @@ def placebo(candles: list, scores: list, trades: list, *, target_r: float,
             risk = p["stop_atr"] * sc.atr
             s = Setup(k, sc.t, d, 0, sc.close, sc.close - d * risk,
                       sc.close + d * target_r * risk, sc.close + d * p["t2_r"] * risk)
-            tr = resolve(candles, s, s.entry + d * target_r * risk, max_hold, cost_bps)
+            tr = resolve(candles, s, s.entry + d * target_r * risk, max_hold, cost_bps,
+                         trail_r)
             total += tr.r if tr is not None and tr.exit is not None else 0.0
         out.append(total)
     return out
@@ -562,18 +577,20 @@ def placebo(candles: list, scores: list, trades: list, *, target_r: float,
 
 def backtest(candles: list, *, since: str | None = None,
              target_r: float = PARAMS["t1_r"], max_hold: int = 30,
-             cost_bps: float = 10.0, draws: int = 500, p: dict = PARAMS):
+             cost_bps: float = 10.0, draws: int = 500, p: dict = PARAMS,
+             trail_r: float | None = None):
     """Score, find setups (only those on candles at or after `since`, if given),
     walk them, and build the placebo. Returns (Report, scores, open trade,
     pending setup)."""
     sc = score(candles, p)
     sets = [s for s in setups(sc, p) if since is None or s.t >= since]
     closed, open_tr, pending, _ = walk(candles, sets, target_r=target_r,
-                                       max_hold=max_hold, cost_bps=cost_bps)
+                                       max_hold=max_hold, cost_bps=cost_bps,
+                                       trail_r=trail_r)
     rep = Report(closed)
     rep.placebo_totals = placebo(candles, sc, closed, target_r=target_r,
                                  max_hold=max_hold, cost_bps=cost_bps,
-                                 draws=draws, p=p, since=since)
+                                 draws=draws, p=p, since=since, trail_r=trail_r)
     return rep, sc, open_tr, pending
 
 
