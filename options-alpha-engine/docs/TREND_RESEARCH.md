@@ -137,6 +137,45 @@ shown", not "proved absent".
   decision before the candle it is about, grade it after. Its historical
   replays are contaminated by memorisation (section 2).
 
+## 6. Result of the first complete run (2026-12-12, user's PC, real Deribit data)
+
+Recorded as printed so that it cannot later be replaced by a better-looking
+re-run. Cost 10bp per unit traded, 1000 time-shifted placebo runs.
+
+| # | hypothesis | p | result |
+|---|---|---|---|
+| 1 | H2 trend long/flat BTC | 0.001 | PASS |
+| 2 | H2 trend long/flat ETH | 0.008 | PASS |
+| 3 | H2 trend long/flat SOL | 0.027 | PASS |
+| 4 | H3 trend long/short BTC | 0.001 | PASS |
+| 5 | H3 trend long/short ETH | 0.011 | PASS |
+| 6 | H3 trend long/short SOL | 0.067 | FAIL (timing not shown) |
+| 7-9 | H1 Lens 4h + trailing | 0.39 / 0.42 / 0.38 | EXPLORATORY: not better than random entries (+5.0R, +22.6R, +7.2R) |
+
+From the same run, as visible on the screenshot (BTC's table scrolled off):
+
+| | Sharpe | CAGR | max DD | exposure |
+|---|---|---|---|---|
+| ETH buy & hold | 0.68 | +25.6% | 80.1% | 1.00 |
+| ETH vol-target hold | 0.60 | +14.1% | 46.1% | 0.41 |
+| ETH trend long/flat | 0.99 | +17.4% | 23.6% | 0.21 |
+| SOL buy & hold | 0.56 | +10.2% | 80.9% | 1.00 |
+| SOL vol-target hold | 0.45 | +9.3% | 43.9% | 0.34 |
+| SOL trend long/flat | 0.79 | +12.9% | 23.7% | 0.16 |
+
+What it means:
+
+* The timing has information on this history. It agrees with the literature
+  the rule was taken from. That history overlaps the samples of some of
+  those papers, so it is not fully out of sample.
+* The gain is in risk, not in return. Long/flat made less per year than
+  buy & hold on ETH, with about a quarter of the drawdown, at about 20%
+  average exposure.
+* Not modelled: perpetual funding, ETF fees and tracking, taxes, and the
+  delay between the 00:00 UTC close and a US-hours ETF order.
+* Next is `forward`, on days after 2026-12-12 only. Parameters stay frozen;
+  any change starts a new pre-registration with a new date.
+
 ## References
 
 * Bailey, D. & Lopez de Prado, M. (2014). The deflated Sharpe ratio. *Journal of Portfolio Management* 40(5), 94-107. https://papers.ssrn.com/abstract=2460551
