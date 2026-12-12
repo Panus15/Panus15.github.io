@@ -366,20 +366,55 @@ def test_the_frozen_rule_is_the_current_one():
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
-def test_chart_data_drops_the_forming_candle_and_reads_volume():
-    h4 = 4 * 3600 * 1000
-    res = {"ticks": [0, h4, 2 * h4], "open": [1, 2, 3], "high": [2, 3, 4],
-           "low": [0.5, 1.5, 2.5], "close": [1.5, 2.5, 3.5], "volume": [10, 20, 30]}
-    got = tl.chart_candles(res, now_ms=2 * h4 + 1)
-    assert [c.c for c in got] == [1.5, 2.5] and got[1].v == 20.0
-    assert got[0].t == "1970-01-01 00:00" and got[1].t == "1970-01-01 04:00"
+def test_chart_data_builds_closed_4h_candles_from_2h_ones():
+    h2, h4 = 2 * 3600 * 1000, 4 * 3600 * 1000
+    res = {"ticks": [0, h2, 2 * h2, 3 * h2, 4 * h2],
+           "open": [1, 2, 3, 4, 5], "high": [2, 3.5, 4, 5, 6],
+           "low": [0.5, 1.5, 2.5, 3.5, 4.5], "close": [1.5, 2.5, 3.5, 4.5, 5.5],
+           "volume": [10, 20, 30, 40, 50]}
+    got = tl.chart_candles(res, now_ms=2 * h4 + 1)       # third 4h candle forming
+    assert len(got) == 2
+    a, b = got
+    assert (a.t, a.o, a.h, a.l, a.c, a.v) == ("1970-01-01 00:00", 1.0, 3.5, 0.5, 2.5, 30.0)
+    assert (b.t, b.o, b.h, b.l, b.c, b.v) == ("1970-01-01 04:00", 3.0, 5.0, 2.5, 4.5, 70.0)
     assert len(tl.chart_candles(res, now_ms=3 * h4)) == 3
+    del res["volume"]
+    assert tl.chart_candles(res, now_ms=3 * h4)[0].v is None
     res["close"] = [1.5]
     try:
         tl.chart_candles(res, now_ms=10 * h4)
         assert False
     except ValueError as e:
         assert "close=1" in str(e)
+
+
+def test_it_asks_deribit_for_a_resolution_deribit_offers():
+    # "240" is a 400 Bad Request on Deribit: 4h is built from 2h candles
+    assert tl.SRC_RES in ("1", "3", "5", "10", "15", "30", "60", "120")
+    assert (4 * 3600 * 1000) % tl.SRC_MS == 0 and tl.SRC_MS == int(tl.SRC_RES) * 60_000
+    h2 = tl.SRC_MS
+    calls = []
+
+    def fake_get(base, method, **kw):
+        calls.append(kw)
+        ts = list(range(kw["start_timestamp"] - kw["start_timestamp"] % h2,
+                        kw["end_timestamp"], h2))
+        return {"ticks": ts, "open": [1.0] * len(ts), "high": [2.0] * len(ts),
+                "low": [0.5] * len(ts), "close": [1.5] * len(ts),
+                "volume": [1.0] * len(ts)}
+
+    import engine.deribit as d
+    real = d._get
+    d._get = fake_get
+    try:
+        now = 400 * 86_400_000 + 3 * 3600 * 1000
+        got = tl.fetch_deribit("BTC", 250, now_ms=now)
+    finally:
+        d._get = real
+    assert all(k["resolution"] == tl.SRC_RES for k in calls) and len(calls) == 3
+    # 03:00 UTC: the 00:00 candle is still forming, so the last is 20:00 yesterday
+    assert len(got) == 250 * 6 and got[-1].t == "1971-02-04 20:00"
+    assert all(c.v == 2.0 for c in got)             # two 2h parts in every 4h candle
 
 
 def test_instrument_names():

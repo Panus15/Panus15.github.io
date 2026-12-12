@@ -56,10 +56,14 @@ def _utc(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
-def chart_candles(res: dict, now_ms: int, step_ms: int = H4_MS) -> list:
-    """Deribit chart data -> closed candles. A candle whose open time plus its
-    length is still in the future is forming, and its 'close' is just the last
-    trade -- scoring it would let the signal change after the fact."""
+#: Deribit's chart endpoint has no 4-hour resolution (it offers 1, 3, 5, 10,
+#: 15, 30, 60, 120, 180, 360, 720 minutes and 1D; "240" is a 400 Bad Request),
+#: so 4h candles are built from 2h ones on the same UTC grid TradingView uses.
+SRC_RES, SRC_MS = "120", 2 * 3600 * 1000
+
+
+def chart_rows(res: dict) -> list:
+    """Deribit chart data -> [(open ms, o, h, l, c, v|None)] oldest first."""
     keys = ("ticks", "open", "high", "low", "close")
     cols = [res.get(k, []) for k in keys]
     vol = res.get("volume")
@@ -68,32 +72,56 @@ def chart_candles(res: dict, now_ms: int, step_ms: int = H4_MS) -> list:
     if len({len(c) for c in cols}) != 1:
         raise ValueError("chart data columns have different lengths: "
                          + ", ".join(f"{k}={len(c)}" for k, c in zip(keys, cols)))
-    out = {}
+    rows = {}
     for row in zip(*cols):
         t, o, h, l, c = row[:5]
         v = float(row[5]) if len(row) > 5 and row[5] is not None else None
-        if t + step_ms <= now_ms:
-            out[int(t)] = lens.Candle(_utc(t), float(o), float(h), float(l),
-                                      float(c), v)
-    return [out[k] for k in sorted(out)]
+        rows[int(t)] = (int(t), float(o), float(h), float(l), float(c), v)
+    return [rows[k] for k in sorted(rows)]
+
+
+def to_4h(rows: list, now_ms: int, step_ms: int = H4_MS) -> list:
+    """Group shorter candles into 4h candles starting at 00:00, 04:00, ... UTC
+    and keep only those that have CLOSED. A 4h candle still forming has a
+    'close' that is just the last trade; scoring it would let the signal change
+    after the fact. Open is the first part's, close the last's, high/low the
+    extremes, volume the sum (None if any part has none)."""
+    buckets = {}
+    for t, o, h, l, c, v in rows:
+        buckets.setdefault(t - t % step_ms, []).append((t, o, h, l, c, v))
+    out = []
+    for k in sorted(buckets):
+        if k + step_ms > now_ms:
+            continue
+        parts = sorted(buckets[k])
+        vs = [x[5] for x in parts]
+        out.append(lens.Candle(_utc(k), parts[0][1], max(x[2] for x in parts),
+                               min(x[3] for x in parts), parts[-1][4],
+                               None if any(v is None for v in vs) else sum(vs)))
+    return out
+
+
+def chart_candles(res: dict, now_ms: int) -> list:
+    return to_4h(chart_rows(res), now_ms)
 
 
 def fetch_deribit(sym: str, days: int, now_ms: int | None = None) -> list:
     from engine.deribit import MAINNET, _get
     now_ms = now_ms or int(datetime.now(timezone.utc).timestamp() * 1000)
     start = now_ms - days * 86_400_000
-    merged = {}
-    chunk = 200 * 86_400_000                  # ~1,200 candles per request
+    start -= start % H4_MS                    # begin on a 4h boundary
+    rows = {}
+    chunk = 100 * 86_400_000                  # 1,200 two-hour candles per request
     t0 = start
     while t0 < now_ms:
         t1 = min(t0 + chunk, now_ms)
         res = _get(MAINNET, "get_tradingview_chart_data",
-                   instrument_name=instrument(sym), resolution="240",
+                   instrument_name=instrument(sym), resolution=SRC_RES,
                    start_timestamp=t0, end_timestamp=t1)
-        for c in chart_candles(res, now_ms):
-            merged[c.t] = c
+        for r in chart_rows(res):
+            rows[r[0]] = r
         t0 = t1
-    return [merged[k] for k in sorted(merged)]
+    return to_4h([rows[k] for k in sorted(rows)], now_ms)
 
 
 def _num(x: str) -> float:
