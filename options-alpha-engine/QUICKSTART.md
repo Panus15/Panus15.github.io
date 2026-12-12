@@ -52,7 +52,7 @@ command that starts the clock, because an invisible clock is one nobody winds.
 cd options-alpha-engine
 python3 demo.py                     # full loop on synthetic data
 python3 -m tools.check_offline      # prove no test needs a network
-for t in tests/test_*.py; do python3 "$t"; done   # 862 tests, 52 files
+for t in tests/test_*.py; do python3 "$t"; done   # 863 tests, 52 files
 ```
 
 ## 1. Test on REAL options (run where outbound network is open)
@@ -194,6 +194,13 @@ sizing -- with references, and fixes three rules BEFORE seeing their results:
 `test` prints buy & hold and a volatility-targeted hold beside each rule, a
 placebo p-value from time-shifted signals, and PASS / FAIL / EXPLORATORY per
 the fixed-sequence rule. Nothing passing is a valid, useful result.
+
+It prints each download and calculation step as it runs, finished with the
+seconds it took (about 1-3 minutes in all). A line left unfinished for minutes
+names the step that is stuck; Ctrl+C there and the traceback says where. If
+Deribit does not answer at all, it stops within seconds and says so. On
+Windows, clicking inside the console window pauses the program until Esc is
+pressed (the window title then starts with "Select").
 
 ## 2. What to look at (and not fool yourself)
 

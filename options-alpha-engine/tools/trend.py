@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
+import urllib.error
 from datetime import datetime, timezone
 
 from engine import lens, trend
@@ -65,7 +67,16 @@ def daily_rows(rows: list, now_ms: int) -> tuple:
     return dates, closes
 
 
-def fetch_daily(sym: str, days: int, now_ms: int | None = None) -> tuple:
+def network_error(e: Exception) -> bool:
+    """True when Deribit never answered (name lookup failed, connection refused
+    or timed out), as opposed to answering with an error -- which is what a span
+    before an instrument's listing date can get. After no answer, asking for
+    the next span would only sit through the same timeout again."""
+    return isinstance(e, OSError) and not isinstance(e, urllib.error.HTTPError)
+
+
+def fetch_daily(sym: str, days: int, now_ms: int | None = None, tick=None) -> tuple:
+    """`tick`, if given, is called after every request (the progress dots)."""
     from engine.deribit import MAINNET, _get
     now_ms = now_ms or int(datetime.now(timezone.utc).timestamp() * 1000)
     rows, err = {}, None
@@ -79,9 +90,11 @@ def fetch_daily(sym: str, days: int, now_ms: int | None = None) -> tuple:
             for r in tlens.chart_rows(res):
                 rows[r[0]] = r
         except Exception as e:  # noqa: BLE001 -- a span before the listing date
-            if rows:
+            if rows or network_error(e):
                 raise
             err = e
+        if tick:
+            tick()
         t0 = t1
     if not rows and err is not None:
         raise err
@@ -98,7 +111,34 @@ def csv_daily(path: str) -> tuple:
 
 
 # --------------------------------------------------------------------------- #
-def run_tests(daily: dict, fourh: dict, *, cost_bps: float, draws: int) -> list:
+class Progress:
+    """Prints each slow step when it starts and finishes the line with the
+    seconds it took. `test` spends minutes downloading and computing with
+    nothing else to show, which looks exactly like a hang; and if something
+    really does hang, the unfinished last line says where."""
+
+    def __init__(self, stream=None):
+        self.stream = stream
+        self.t0 = time.monotonic()
+
+    def _write(self, text: str) -> None:
+        out = self.stream or sys.stdout
+        out.write(text)
+        out.flush()
+
+    def start(self, what: str) -> None:
+        self._write(f"  {what} ")
+        self.t0 = time.monotonic()
+
+    def tick(self) -> None:
+        self._write(".")
+
+    def done(self, note: str = "ok") -> None:
+        self._write(f" {note} ({time.monotonic() - self.t0:.0f}s)\n")
+
+
+def run_tests(daily: dict, fourh: dict, *, cost_bps: float, draws: int,
+              progress: Progress | None = None) -> list:
     """Evaluate every hypothesis in SEQUENCE whose data is present. Returns
     rows of dicts in sequence order, with `p` and `stats`."""
     cache, out = {}, []
@@ -109,8 +149,12 @@ def run_tests(daily: dict, fourh: dict, *, cost_bps: float, draws: int) -> list:
             if not candles:
                 row["verdict"] = "NO DATA"
             else:
+                if progress:
+                    progress.start(f"{sym} H1: Lens 4h + trailing exit, {draws} random-entry runs")
                 rep, *_ = lens.backtest(candles, trail_r=H1["trail_r"], max_hold=H1["max_hold"],
                                         cost_bps=H1["cost_bps"], draws=draws)
+                if progress:
+                    progress.done(f"{rep.n} trades")
                 pl = rep.placebo_totals
                 row.update(rep=rep, n=rep.n,
                            p=trend.p_value(rep.total_r, pl) if pl else None)
@@ -119,7 +163,11 @@ def run_tests(daily: dict, fourh: dict, *, cost_bps: float, draws: int) -> list:
                 row["verdict"] = "NO DATA"
             else:
                 if sym not in cache:
+                    if progress:
+                        progress.start(f"{sym} H2+H3: trend rules, {draws} time-shifted runs each")
                     cache[sym] = trend.evaluate(daily[sym][1], cost_bps=cost_bps, draws=draws)
+                    if progress:
+                        progress.done()
                 res = cache[sym]
                 row.update(res=res, p=res[kind]["p"], stats=res[kind]["stats"])
         out.append(row)
@@ -238,18 +286,26 @@ def main(argv=None) -> int:
               f"fixed on {trend.FROZEN['date']}", file=sys.stderr)
         return 1
 
-    daily = {}
+    daily, prog = {}, Progress()
     if a.csv:
         daily[a.name or a.csv] = csv_daily(a.csv)
     else:
+        if a.command == "test":
+            print("Downloading from Deribit, then running the 9 pre-registered tests -- "
+                  "usually 1 to 3 minutes.\nEach step prints as it runs. If one line stops "
+                  "changing for 5 minutes, press Ctrl+C and send a screenshot.", flush=True)
         for s in [x.strip().upper() for x in a.symbols.split(",") if x.strip()]:
+            prog.start(f"{s} daily candles")
             try:
-                daily[s] = fetch_daily(s, a.days)
+                daily[s] = fetch_daily(s, a.days, tick=prog.tick)
+                prog.done(f"{len(daily[s][1])} days")
             except Exception as e:  # noqa: BLE001
+                prog.done("FAILED")
                 print(f"{s}: could not fetch daily candles ({e})", file=sys.stderr)
     daily = {k: v for k, v in daily.items() if len(v[1]) > trend.start_index() + 2}
     if not daily:
-        print("no usable daily history", file=sys.stderr)
+        print("no usable daily history -- if Deribit did not answer, check the internet "
+              "connection (on Windows: ipconfig /flushdns) and run it again", file=sys.stderr)
         return 1
 
     if a.command == "now":
@@ -289,11 +345,14 @@ def main(argv=None) -> int:
         return 0
     fourh = {}
     for s in daily:
+        prog.start(f"{s} 4h candles, last {H1['days']} days (for H1)")
         try:
-            fourh[s] = tlens.fetch_deribit(s, H1["days"])
+            fourh[s] = tlens.fetch_deribit(s, H1["days"], tick=prog.tick)
+            prog.done(f"{len(fourh[s])} candles")
         except Exception as e:  # noqa: BLE001
+            prog.done("FAILED")
             print(f"{s}: could not fetch 4h candles ({e})", file=sys.stderr)
-    rows = judge(run_tests(daily, fourh, cost_bps=a.cost_bps, draws=a.draws))
+    rows = judge(run_tests(daily, fourh, cost_bps=a.cost_bps, draws=a.draws, progress=prog))
     print_tests(rows, daily, a.cost_bps)
     return 0
 

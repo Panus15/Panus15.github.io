@@ -105,7 +105,8 @@ def chart_candles(res: dict, now_ms: int) -> list:
     return to_4h(chart_rows(res), now_ms)
 
 
-def fetch_deribit(sym: str, days: int, now_ms: int | None = None) -> list:
+def fetch_deribit(sym: str, days: int, now_ms: int | None = None, tick=None) -> list:
+    """`tick`, if given, is called after every request (progress dots)."""
     from engine.deribit import MAINNET, _get
     now_ms = now_ms or int(datetime.now(timezone.utc).timestamp() * 1000)
     start = now_ms - days * 86_400_000
@@ -120,6 +121,8 @@ def fetch_deribit(sym: str, days: int, now_ms: int | None = None) -> list:
                    start_timestamp=t0, end_timestamp=t1)
         for r in chart_rows(res):
             rows[r[0]] = r
+        if tick:
+            tick()
         t0 = t1
     return to_4h([rows[k] for k in sorted(rows)], now_ms)
 

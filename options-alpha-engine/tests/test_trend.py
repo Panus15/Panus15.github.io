@@ -258,20 +258,50 @@ def test_fetch_daily_keeps_closed_days_and_tolerates_spans_before_listing():
     import engine.deribit as d
     real = d._get
     d._get = fake_get
+    ticks = []
     try:
-        ds, cl = tt.fetch_daily("BTC", 2000, now_ms=2000 * D + 5)
+        ds, cl = tt.fetch_daily("BTC", 2000, now_ms=2000 * D + 5, tick=lambda: ticks.append(1))
     finally:
         d._get = real
     assert all(k["resolution"] == "1D" for k in calls)
     assert cl[0] == 1000.0 and cl[-1] == 1999.0                # today (2000) is forming
     assert ds[-1] == "1975-06-23" and len(cl) == 1000
+    assert len(ticks) == len(calls) == 3        # a progress dot per request, failed ones too
+
+
+def test_no_answer_from_deribit_is_not_mistaken_for_a_span_before_listing():
+    # A failed name lookup used to be retried span after span, each one waiting
+    # out the timeout in silence -- which looked like a hang.
+    import urllib.error
+    assert tt.network_error(urllib.error.URLError("getaddrinfo failed"))
+    assert tt.network_error(TimeoutError("timed out"))
+    assert tt.network_error(ConnectionResetError())
+    assert not tt.network_error(urllib.error.HTTPError("u", 400, "Bad Request", {}, None))
+    assert not tt.network_error(RuntimeError("Deribit error"))
+    calls = []
+
+    def no_answer(base, method, **kw):
+        calls.append(kw)
+        raise urllib.error.URLError("getaddrinfo failed")
+
+    import engine.deribit as d
+    real = d._get
+    d._get = no_answer
+    try:
+        tt.fetch_daily("BTC", 3300, now_ms=4000 * tt.DAY_MS)
+        raised = False
+    except urllib.error.URLError:
+        raised = True
+    finally:
+        d._get = real
+    assert raised and len(calls) == 1
 
 
 def _cli(argv, closes):
     real_d, real_4 = tt.fetch_daily, tt.tlens.fetch_deribit
     ds = [f"2020-{1 + i // 28 % 12:02d}-{1 + i % 28:02d}" for i in range(len(closes))]
-    tt.fetch_daily = lambda s, days, now_ms=None: (ds, closes)
-    tt.tlens.fetch_deribit = lambda s, days, now_ms=None: []
+    tt.fetch_daily = lambda s, days, now_ms=None, tick=None: (ds, closes)
+    tt.tlens.fetch_deribit = lambda s, days, now_ms=None, tick=None: []
     out, err = io.StringIO(), io.StringIO()
     try:
         with redirect_stdout(out), redirect_stderr(err):
@@ -292,6 +322,11 @@ def test_test_prints_the_sequence_and_missing_4h_data_stops_it_honestly():
     assert rc == 0 and "PRE-REGISTERED TEST" in out
     assert "H1 Lens 4h + trailing   BTC" in out and "NO DATA" in out
     assert "ETH" in out and "-> " in out
+    # every slow step says what it is doing and is finished with its time, so
+    # minutes of downloading and computing do not look like a hang
+    assert out.index("Ctrl+C") < out.index("BTC daily candles") < out.index("PRE-REGISTERED")
+    assert re.search(r"BTC daily candles .*900 days \(\d+s\)\n", out)
+    assert re.search(r"BTC H2\+H3: trend rules, 20 time-shifted runs each .*ok \(\d+s\)\n", out)
 
 
 def _run_all():

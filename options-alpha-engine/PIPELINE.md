@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 52 test files · **862 tests, all green** · pure stdlib, no
+**Scale:** 52 test files · **863 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -931,7 +931,12 @@ and the Lens with a 2R trailing exit (H1). Each is judged against buy & hold,
 a vol-targeted hold and a time-shifted placebo, in a fixed sequence at 5%
 (FDA 2022), so printing nine lines does not buy nine chances. Power was
 measured: simulated trend regimes pass 11 of 26 runs, pure noise 1 of 46.
-19 tests, including no-look-ahead checks on every weight.
+20 tests, including no-look-ahead checks on every weight. On its first run on
+a user's PC it printed nothing while it worked and was reported as hung, so
+every download and calculation step now prints as it runs. A failed name lookup also used to be
+retried span after span, each waiting out the timeout; it now stops at the
+first request that gets no answer. A span Deribit answers with an error, as
+before a listing date, is still skipped.
 
 ### 2.8 The volatility input, measured against a known answer
 
@@ -1217,7 +1222,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 862 tests, 52 files
+for t in tests/test_*.py; do python3 "$t"; done      # 863 tests, 52 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second

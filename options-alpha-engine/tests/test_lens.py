@@ -408,10 +408,12 @@ def test_it_asks_deribit_for_a_resolution_deribit_offers():
     d._get = fake_get
     try:
         now = 400 * 86_400_000 + 3 * 3600 * 1000
-        got = tl.fetch_deribit("BTC", 250, now_ms=now)
+        ticks = []
+        got = tl.fetch_deribit("BTC", 250, now_ms=now, tick=lambda: ticks.append(1))
     finally:
         d._get = real
     assert all(k["resolution"] == tl.SRC_RES for k in calls) and len(calls) == 3
+    assert len(ticks) == 3                          # a progress dot per request
     # 03:00 UTC: the 00:00 candle is still forming, so the last is 20:00 yesterday
     assert len(got) == 250 * 6 and got[-1].t == "1971-02-04 20:00"
     assert all(c.v == 2.0 for c in got)             # two 2h parts in every 4h candle
