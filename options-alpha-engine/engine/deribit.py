@@ -86,18 +86,40 @@ def book_summary_to_chain(
             kind=kind,
             bid=round(bid_coin * px, 4),
             ask=round(ask_coin * px, 4),
+            # Carried, like Tradier's. Absent or 0 means UNKNOWN downstream, never
+            # zero — `models/oi_share.py` refuses to conclude from missing data.
+            open_interest=int(item.get("open_interest") or 0),
         ))
     return OptionChain(symbol=symbol, spot=index_price, r=r, q=q,
                        quotes=quotes, asof=asof.isoformat())
 
 
 def save_chain_json(chain: OptionChain, path: str) -> None:
-    """Dump to the JsonFileAdapter schema — freeze a live pull as a CI fixture."""
+    """Dump to the JsonFileAdapter schema — freeze a live pull as a CI fixture.
+
+    OPEN INTEREST IS WRITTEN. It used to be dropped, and that broke the one study
+    this repo can finish in an afternoon. `TradierAdapter` parses `open_interest`
+    into every quote; this dropped it; `JsonFileAdapter` did not read it either. So
+    the documented route —
+
+        run_live tradier --symbol QQQ --dump qqq.json
+        oi_share --source replay --chain-json qqq.json
+
+    — could never answer the crowding question, because the field was gone by the
+    second line. `tools/oi_share.py` even printed "a replayed chain only does if it
+    was dumped with it", naming a precondition the dump command could not satisfy.
+
+    A quote with no OI is written as 0, which this codebase reads as UNKNOWN rather
+    than as zero: the distinction is load-bearing, because a 0 read as real would
+    make a fund's share of open interest look infinite or refute the premise on an
+    absence of data.
+    """
     obj = {
         "symbol": chain.symbol, "spot": chain.spot, "r": chain.r, "q": chain.q,
         "asof": chain.asof,
         "quotes": [{"expiry_days": qt.expiry_days, "strike": qt.strike,
-                    "kind": qt.kind, "bid": qt.bid, "ask": qt.ask}
+                    "kind": qt.kind, "bid": qt.bid, "ask": qt.ask,
+                    "open_interest": int(getattr(qt, "open_interest", 0) or 0)}
                    for qt in chain.quotes],
     }
     with open(path, "w") as f:
@@ -143,6 +165,34 @@ class DeribitAdapter:
                    instrument_name=f"{cur}-PERPETUAL", resolution="1D",
                    start_timestamp=start_ms, end_timestamp=now_ms)
         return [float(c) for c in res.get("close", [])]
+
+    def price_history_dated(self, symbol: str | None = None,
+                            days: int = 400) -> list[tuple[str, float]]:
+        """[(UTC date 'YYYY-MM-DD', close)] oldest first, one per daily candle.
+
+        The paper ledger needs to know WHICH day each close belongs to. A list of
+        bare closes cannot say, so a forward test that appended one close per run
+        silently stretched its clock whenever a run was missed: thirty bars stopped
+        meaning thirty days. Today's candle is still forming, so its 'close' is the
+        latest trade; a later call returns the final value for the same date.
+        """
+        cur = (symbol or self.currency).upper()
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        start_ms = now_ms - days * 86_400_000
+        res = _get(self.base, "get_tradingview_chart_data",
+                   instrument_name=f"{cur}-PERPETUAL", resolution="1D",
+                   start_timestamp=start_ms, end_timestamp=now_ms)
+        return dated_closes(res)
+
+
+def dated_closes(res: dict) -> list[tuple[str, float]]:
+    """Pair Deribit chart data's candle-open timestamps (ms, UTC) with closes."""
+    ticks, closes = res.get("ticks", []), res.get("close", [])
+    if len(ticks) != len(closes):
+        raise ValueError(f"chart data has {len(ticks)} timestamps for "
+                         f"{len(closes)} closes")
+    return [(datetime.fromtimestamp(t / 1000, timezone.utc).date().isoformat(),
+             float(c)) for t, c in zip(ticks, closes)]
 
 
 def main(argv=None):

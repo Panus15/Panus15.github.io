@@ -28,7 +28,15 @@ from tools import paper_trade
 from tools.paper_trade import CAL_DAYS, PaperLedger, paper_trade_series
 
 PRICES = price_path_with_crash(900)
-CHAIN = synthetic_chain_series(dte=21)
+# A ladder with WINGS, as synthetic_chain_series' own docstring tells callers who
+# need them to ask for. The coarse default is +/-15% with a $0.02 floor, which in a
+# calm regime leaves three strikes at +/-5% — and coverage is now measured in
+# sigma*sqrt(T), so the span a crash regime needs grows exactly when the default
+# ladder cannot supply it. With no date passing coverage the series recorded zero
+# trades, which is the silence this file's own test exists to detect.
+CHAIN = synthetic_chain_series(
+    dte=21, ladder=tuple(round(-0.30 + 0.025 * i, 3) for i in range(25)),
+    min_px=0.001)
 F = BaselineDensityForecaster()
 
 
@@ -275,6 +283,288 @@ def test_cli_record_settle_report_offline():
         assert "VERDICT" in buf.getvalue() and "CALIBRATION" in buf.getvalue()
     finally:
         shutil.rmtree(d)
+
+
+
+# --------------------------------------------------------------------------
+# The deadlock: reachable tenors and tradeable tenors had no overlap
+# --------------------------------------------------------------------------
+
+def _prices():
+    """A price path scaled to the ETF spot the ladder is built around."""
+    return [680.0 * p / PRICES[0] for p in PRICES[:400]]
+
+
+def _ladder(spot=680.0, dtes=(1, 2, 3, 23, 30, 35), iv=0.16):
+    """A realistic ETF book: near-daily expiries plus a monthly, penny quotes.
+
+    The wings matter. At 1-3 DTE a strike 10% out is worth fractions of a cent
+    and the zero-bid filter drops it, so rnd._coverage_ok fails there and only
+    there — which is the whole point of this fixture.
+
+    The ladder reaches +/-18% and the floor is a tenth of a cent, because coverage
+    is now measured in sigma*sqrt(T) rather than as a fixed +/-10%: at 35 DTE and a
+    16% vol it needs +/-12.4%, and the old +/-15% ladder lost its -12% put to a
+    one-cent floor and came up 0.4 points short. Short tenors still fail, exactly as
+    before — a 10%-OTM put one day out is worth ~1e-30 and no floor saves it.
+    """
+    from engine import pricing
+    from engine.data import OptionChain, OptionQuote
+    quotes = []
+    for dte in dtes:
+        t = dte / 365.0
+        for k in [round(spot * m, 1) for m in
+                  (0.82, 0.85, 0.88, 0.90, 0.95, 1.0, 1.05, 1.10, 1.12,
+                   1.15, 1.18)]:
+            for kind in ("call", "put"):
+                px = pricing.price(spot, k, t, 0.04, 0.0, iv, kind)
+                if px < 0.001:                   # the vendor's zero-bid wings
+                    continue
+                quotes.append(OptionQuote(dte, k, kind,
+                                          round(px * 0.995, 2), round(px * 1.005, 2)))
+    return OptionChain("SPY", spot, 0.04, 0.0, quotes, asof="2026-08-25")
+
+
+def test_a_requested_tenor_that_is_not_listed_still_records():
+    """THE blocker. rnd._slice matches expiry_days exactly, so `--dte 30`
+    against a chain listing 1/2/3/23/35 yielded an empty slice, every Q
+    extractor raised, record() returned None and the ledger stayed empty
+    forever. The forward test — the only thing that can answer whether this
+    engine predicts anything — could never start."""
+    chain = _ladder(dtes=(1, 2, 3, 23, 35))
+    led = PaperLedger()
+    e = led.record(chain, _prices(), 200, BaselineDensityForecaster(), dte=30)
+    assert e is not None, "an unlisted tenor still records nothing"
+    assert e["dte"] == 35 or e["dte"] == 23, e["dte"]
+    assert e["requested_dte"] == 30
+
+
+def test_the_snap_is_recorded_not_silent():
+    """A silent move from 30d to 3d would fill the ledger with entries at a
+    tenor nobody chose, every VRP measured against a forecast horizon it does
+    not match, and nothing in the file to reveal it afterwards."""
+    chain = _ladder(dtes=(1, 2, 3, 23, 35))
+    e = PaperLedger().record(chain, _prices(), 200, BaselineDensityForecaster(),
+                             dte=30)
+    assert e["expiry_snapped"], "the snap left no trace in the entry"
+    assert "30d" in e["expiry_snapped"] and str(e["dte"]) in e["expiry_snapped"]
+
+    exact = PaperLedger().record(_ladder(dtes=(30,)), _prices(), 200,
+                                 BaselineDensityForecaster(), dte=30)
+    assert exact["expiry_snapped"] is None, "it announced a snap that never happened"
+    assert exact["requested_dte"] == exact["dte"] == 30
+
+
+def test_the_ledger_records_whether_the_chain_was_converted():
+    """A ledger mixing de-Americanized and raw chains is unanalysable later:
+    they are not the same measurement. PREREGISTRATION.md §4.5."""
+    chain = _ladder(dtes=(30,))
+    plain = PaperLedger().record(chain, _prices(), 200,
+                                 BaselineDensityForecaster(), dte=30)
+    conv = PaperLedger().record(chain, _prices(), 200,
+                                BaselineDensityForecaster(), dte=30, american=True)
+    assert plain["de_americanized"] is False
+    assert conv["de_americanized"] is True
+
+
+def test_record_accepts_the_american_flag_that_the_registration_requires():
+    """run_live had --american; record did not, so every SPY/QQQ forecast this
+    ledger froze violated the repo's own stated rule while looking correct.
+
+    Asserted through the CLI's own help rather than by introspecting a parser
+    object: --american lives on the `record` SUBparser, and a check that reads
+    the top-level parser passes whether or not the flag was ever wired up.
+    """
+    import contextlib
+    import io
+    from tools.paper_trade import main as pt_main
+
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            pt_main(["record", "--help"])
+    except SystemExit:
+        pass
+    out = buf.getvalue()
+    assert "--american" in out, f"record still has no --american flag:\n{out}"
+    assert "--max-expirations" in out, "record cannot widen the expiry window"
+    assert "SPY" in out or "ETF" in out, "the flag does not say when it is required"
+
+
+# --------------------------------------------------------------------------
+# The clock: one bar per DAY, not one bar per run
+#
+# The journal used to grow by one close per `record` run, so "bar" meant "run".
+# On the first real deployment -- a home PC that is not always on at 18:00 -- the
+# ledger held 11 entries after about four weeks. Every missed day stretched the
+# clock: an entry made with a 30-day option would have been graded at the 30th
+# RUN after it, weeks after the option expired, against a hedge path whose daily
+# steps spanned several days. These tests pin the dated journal that replaces it.
+# --------------------------------------------------------------------------
+import datetime as _dt
+
+D0 = _dt.date(2024, 1, 1)
+DAYS = [(D0 + _dt.timedelta(days=i)).isoformat() for i in range(len(PRICES))]
+
+
+def _vendor(upto, *, forming=None):
+    """The vendor's dated daily closes through day `upto`. `forming` replaces the
+    last close, as a candle still forming at record time would."""
+    out = list(zip(DAYS[:upto + 1], PRICES[:upto + 1]))
+    if forming is not None:
+        out[-1] = (out[-1][0], forming)
+    return out
+
+
+def _run_record(d, lp, day, *, source="deribit", dated=True, forming=None):
+    """One `record` run on `day`, with the vendor and the chain substituted."""
+    from tools import run_live
+    chain = CHAIN(day, list(PRICES[:day + 1]))
+    chain.asof = DAYS[day]
+    saved = (run_live.fetch, paper_trade._dated_history)
+    run_live.fetch = lambda src, args: (chain, list(PRICES[:day + 1]))
+    paper_trade._dated_history = (
+        (lambda args: _vendor(day, forming=forming)) if dated else (lambda args: None))
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            paper_trade.main(["record", "--source", source, "--ledger", lp,
+                              "--dte", "21", "--currency", "BTC"])
+    finally:
+        run_live.fetch, paper_trade._dated_history = saved
+    return buf.getvalue()
+
+
+def _tmp():
+    d = tempfile.mkdtemp()
+    return d, os.path.join(d, "btc.jsonl")
+
+
+def test_a_missed_day_does_not_stretch_the_clock():
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99)
+        _run_record(d, lp, 105)                      # five days the PC was off
+        led = PaperLedger.load(lp)
+        assert [e["entry_index"] for e in led.entries] == [99, 105]
+        j = json.load(open(lp + ".prices.json"))
+        assert j["dates"] == DAYS[:106] and j["closes"] == list(PRICES[:106])
+    finally:
+        shutil.rmtree(d)
+
+
+def test_an_entry_is_graded_on_the_close_of_its_own_expiry_day():
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99)
+        _run_record(d, lp, 120)                      # day 120: expiry day, still forming
+        e = PaperLedger.load(lp).entries[0]
+        assert e["status"] == "open", "graded on a candle that had not closed"
+        _run_record(d, lp, 121)
+        e = PaperLedger.load(lp).entries[0]
+        assert e["status"] == "settled"
+        assert e["s_realized"] == PRICES[99 + 21]
+        if e["traded"]:
+            path = _realize_short_straddle(PRICES, 99, 21, e["strike"], e["entry_iv"],
+                                           e["r"], e["q"], e.get("hedge_bps", 5e-4),
+                                           e.get("spread_frac", 0.015))
+            assert e["trade_pnl"] == sum(path.values())
+        else:
+            assert e["trade_pnl"] is None
+    finally:
+        shutil.rmtree(d)
+
+
+def test_a_second_run_on_the_same_day_adds_nothing_but_refreshes_the_close():
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99, forming=PRICES[99] * 0.97)
+        out = _run_record(d, lp, 99)
+        assert "already exists" in out
+        assert len(PaperLedger.load(lp).entries) == 1
+        j = json.load(open(lp + ".prices.json"))
+        assert len(j["dates"]) == 100 and j["closes"][-1] == PRICES[99]
+    finally:
+        shutil.rmtree(d)
+
+
+def test_a_legacy_journal_is_converted_and_its_entries_re_pointed():
+    """The deployed ledger: recorded on the run-counted clock with days missed."""
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99, source="replay", dated=False)
+        _run_record(d, lp, 105, source="replay", dated=False)
+        legacy = json.load(open(lp + ".prices.json"))
+        assert len(legacy) == 101                    # 5 missed days, 1 bar
+        assert [e["entry_index"] for e in PaperLedger.load(lp).entries] == [99, 100]
+        out = _run_record(d, lp, 106)
+        assert "converted to one bar per DAY" in out
+        assert json.load(open(lp + ".prices.json.legacy")) == legacy
+        led = PaperLedger.load(lp)
+        assert [e["entry_index"] for e in led.entries] == [99, 105, 106]
+        assert json.load(open(lp + ".prices.json"))["dates"] == DAYS[:107]
+    finally:
+        shutil.rmtree(d)
+
+
+def test_legacy_grades_are_redone_on_days():
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99, source="replay", dated=False)
+        # the old clock: 21 more RUNS, on days 106..126, so day 99's entry is
+        # graded at run-index 120 = the close of day 126
+        for day in range(106, 127):
+            _run_record(d, lp, day, source="replay", dated=False)
+        e = PaperLedger.load(lp).entries[0]
+        assert e["status"] == "settled" and e["s_realized"] == PRICES[126]
+        out = _run_record(d, lp, 127)
+        assert "reopened" in out
+        e = PaperLedger.load(lp).entries[0]
+        assert e["status"] == "settled" and e["s_realized"] == PRICES[120]
+    finally:
+        shutil.rmtree(d)
+
+
+def test_settle_and_report_read_the_dated_journal():
+    d, lp = _tmp()
+    try:
+        _run_record(d, lp, 99)
+        j = {"dates": DAYS[:130], "closes": list(PRICES[:130])}
+        with open(lp + ".prices.json", "w") as fh:
+            json.dump(j, fh)
+        with contextlib.redirect_stdout(io.StringIO()):
+            paper_trade.main(["settle", "--ledger", lp])
+        e = PaperLedger.load(lp).entries[0]
+        assert e["status"] == "settled" and e["s_realized"] == PRICES[120]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            paper_trade.main(["report", "--ledger", lp])
+        assert "VERDICT" in buf.getvalue()
+    finally:
+        shutil.rmtree(d)
+
+
+def test_merge_fills_gaps_forward_and_the_vendor_wins():
+    j, filled = paper_trade._merge_dated(
+        {"dates": ["2024-01-01", "2024-01-02"], "closes": [1.0, 2.0]},
+        [("2024-01-02", 2.5), ("2024-01-05", 5.0)])
+    assert j == {"dates": ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04",
+                           "2024-01-05"], "closes": [1.0, 2.5, 2.5, 2.5, 5.0]}
+    assert filled == 2
+    assert paper_trade._final_bars(j, "2024-01-05") == [1.0, 2.5, 2.5, 2.5]
+
+
+def test_deribit_candles_are_paired_with_their_utc_dates():
+    from engine.deribit import dated_closes
+    day = 86_400_000
+    t0 = int(_dt.datetime(2024, 3, 1, tzinfo=_dt.timezone.utc).timestamp() * 1000)
+    got = dated_closes({"ticks": [t0, t0 + day], "close": [60000, 61000.5]})
+    assert got == [("2024-03-01", 60000.0), ("2024-03-02", 61000.5)]
+    try:
+        dated_closes({"ticks": [t0], "close": [1.0, 2.0]})
+        assert False, "a timestamp/close mismatch must be refused"
+    except ValueError:
+        pass
 
 
 def _run_all():
