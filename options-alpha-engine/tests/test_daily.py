@@ -594,6 +594,25 @@ def test_the_dashboard_reports_the_ledger_counts_it_drew():
         assert f"{rec.n_settled} settled" in detail, (detail, rec.n_settled)
 
 
+def test_the_ledger_status_names_the_next_expiry_by_date():
+    """Each entry is graded on its own expiry DAY. The status used to say "the first
+    score appears 30 records after the first entry", which was the run-counted
+    clock's wording and wrong on any PC that misses a run."""
+    d = tempfile.mkdtemp()
+    try:
+        p = os.path.join(d, "l.jsonl")
+        with open(p, "w") as fh:
+            for asof, dte, st in (("2026-11-14", 30, "open"), ("2026-11-20", 20, "open"),
+                                  ("2026-11-01", 7, "settled"), ("bad", 30, "open")):
+                fh.write(json.dumps({"asof": asof, "dte": dte, "status": st}) + "\n")
+        s = status(_cfg(ledger=p, dte=30))
+        assert "next to be graded: the entry expiring 2026-12-10" in s, s
+        assert "records after" not in s
+        assert "29 more scored entries are needed" in s, s
+    finally:
+        shutil.rmtree(d)
+
+
 def test_status_names_the_dashboard_and_whether_it_exists_yet():
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:

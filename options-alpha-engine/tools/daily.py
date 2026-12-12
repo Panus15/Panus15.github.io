@@ -195,6 +195,7 @@ def status(cfg: dict) -> str:
 
     if cfg.get("ledger") and os.path.exists(cfg["ledger"]):
         n = settled = corrupt = 0
+        matures = []                    # (date, asof) of every still-open entry
         with open(cfg["ledger"]) as fh:
             for line in fh:
                 line = line.strip()
@@ -207,14 +208,29 @@ def status(cfg: dict) -> str:
                     continue
                 n += 1
                 settled += entry.get("status") == "settled"
+                if entry.get("status") == "open":
+                    try:
+                        d0 = datetime.date.fromisoformat(str(entry.get("asof"))[:10])
+                        matures.append(d0 + datetime.timedelta(
+                            days=int(entry.get("dte", cfg["dte"]))))
+                    except (TypeError, ValueError):
+                        pass
         need = 30
         lines.append(f"  paper ledger    {n} entries, {settled} settled "
                      f"(need {need} settled for a verdict)"
                      + (f"  !! {corrupt} unreadable line(s)" if corrupt else ""))
         if settled < need:
-            lines.append(f"                  the first score appears {cfg['dte']} "
-                         f"records after the first entry — that lag is the honest "
-                         f"cost of an out-of-sample test")
+            # Each entry is graded on the close of its own expiry DAY, the day after
+            # that day has ended. Saying "N records after the first entry" was the
+            # run-counted clock's wording, and it was wrong whenever a run was missed.
+            if matures:
+                first = min(matures)
+                lines.append(f"                  next to be graded: the entry expiring "
+                             f"{first.isoformat()} (scored the day after)")
+            lines.append(f"                  each entry is scored after its option "
+                         f"expires — that wait is the honest cost of an "
+                         f"out-of-sample test; {need - settled} more scored "
+                         f"entries are needed")
     elif cfg.get("ledger"):
         lines.append("  paper ledger    NOT STARTED — forward-test time only "
                      "accrues once it does")
@@ -303,7 +319,7 @@ def write_wrapper(cfg: dict, *, python: str | None = None,
     payload in /tr as one double-quoted string with no way to escape an inner
     quote, so the previous template — `/tr "cmd /c cd <root> && <python> -m ..."`
     — could not survive a space anywhere in the interpreter path or the repo
-    path. C:\Program Files\Python313\python.exe split at the space and the task
+    path. C:\\Program Files\\Python313\\python.exe split at the space and the task
     failed every single day while schtasks still reported it registered, which
     is the worst available outcome: a clock the operator believes is running.
     """
