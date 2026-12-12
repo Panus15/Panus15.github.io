@@ -379,6 +379,132 @@ def _journal_path(args):
     return args.prices or (args.ledger + ".prices.json")
 
 
+# --------------------------------------------------------------------------- #
+# The DATED journal.
+#
+# The first journal was a bare list grown by one close per `record` run. That
+# makes "bar" mean "run", not "day", and the two only agree on a machine that runs
+# exactly once every day. A home PC that is off at 18:00 on some days stretches
+# the clock: an entry made with a 30-day option is graded at the 30th RUN after
+# it, which can be weeks after the option expired, against a hedge path whose
+# "daily" steps span several days. A second run on the same day shortens it.
+# Measured on the first real deployment: 11 entries over about four weeks.
+#
+# So where the source can say which day each close belongs to (Deribit can), the
+# journal stores {"dates": [...], "closes": [...]}, one bar per calendar day,
+# merged from the vendor on every run. Missed days are filled from the vendor's own
+# history, a candle that was still forming last time is replaced by its final
+# close, and every open entry is pointed at the bar of its OWN date before it is
+# graded. Sources without dates keep the old list.
+# --------------------------------------------------------------------------- #
+def _dated_history(args):
+    """[(iso date, close)] oldest first, or None when the source has no dates."""
+    if args.source != "deribit":
+        return None
+    from engine.deribit import DeribitAdapter
+    return DeribitAdapter(args.currency).price_history_dated(days=args.days)
+
+
+def _merge_dated(journal: dict, dated) -> tuple[dict, int]:
+    """Merge vendor (date, close) pairs into a dated journal; the vendor wins on a
+    date both have. Gaps between dates are forward-filled so that index == day.
+    Returns (journal, number of days forward-filled)."""
+    import datetime as _dt
+    m = dict(zip(journal.get("dates", []), journal.get("closes", [])))
+    for d, c in dated:
+        m[str(d)[:10]] = float(c)
+    if not m:
+        return {"dates": [], "closes": []}, 0
+    days = sorted(m)
+    d0, d1 = _dt.date.fromisoformat(days[0]), _dt.date.fromisoformat(days[-1])
+    dates, closes, filled, last = [], [], 0, None
+    for i in range((d1 - d0).days + 1):
+        d = (d0 + _dt.timedelta(days=i)).isoformat()
+        if d in m:
+            last = m[d]
+        else:
+            filled += 1
+        dates.append(d)
+        closes.append(last)
+    return {"dates": dates, "closes": closes}, filled
+
+
+def _align_open_entries(led, dates) -> int:
+    """Point every OPEN entry at the bar of its own date. Returns how many moved."""
+    idx = {d: i for i, d in enumerate(dates)}
+    moved = 0
+    for e in led.entries:
+        if e["status"] != "open":
+            continue
+        i = idx.get(str(e.get("asof"))[:10])
+        if i is not None and i != e["entry_index"]:
+            e["entry_index"] = i
+            moved += 1
+    return moved
+
+
+_GRADES = ("s_realized", "p_nll", "q_nll", "p_crps", "q_crps", "p_left_tail",
+           "q_left_tail", "trade_pnl")
+
+
+def _reopen_for_regrading(led, dates) -> int:
+    """A legacy ledger's settled entries were graded on a run-counted clock. Where
+    the entry's own date is in the dated journal, reopen it so it is graded again
+    on days. Returns how many were reopened."""
+    have = set(dates)
+    n = 0
+    for e in led.entries:
+        if e["status"] == "settled" and str(e.get("asof"))[:10] in have:
+            for k in _GRADES:
+                e.pop(k, None)
+            e["status"] = "open"
+            n += 1
+    return n
+
+
+def _final_bars(journal: dict, today: str) -> list:
+    """Closes of days that have ENDED. Today's candle is still forming; grading an
+    expiry against it would score the option on a price that is not its close."""
+    return [c for d, c in zip(journal["dates"], journal["closes"]) if d < today]
+
+
+def _record_dated(args, chain, dated, jpath):
+    """The dated path of `record`. Returns (journal, ledger, entry or None)."""
+    import datetime as _dt
+    old = _load_json(jpath, None)
+    led = _open_ledger(args, create=True)
+    legacy = isinstance(old, list)
+    if legacy:
+        with open(jpath + ".legacy", "w") as fh:          # never destroy it
+            json.dump(old, fh)
+    journal, filled = _merge_dated({} if legacy or old is None else old, dated)
+    asof = str(chain.asof)[:10] if chain.asof else _dt.datetime.now(
+        _dt.timezone.utc).date().isoformat()
+    if asof not in journal["dates"]:
+        # the vendor has no candle for today yet: today's spot stands in, and the
+        # next run's merge replaces it with the vendor's own value
+        journal, more = _merge_dated(journal, [(asof, float(chain.spot))])
+        filled += more
+    if legacy:
+        n = _reopen_for_regrading(led, journal["dates"])
+        print(f"journal: converted to one bar per DAY "
+              f"(old run-counted list kept as {os.path.basename(jpath)}.legacy)"
+              + (f"; {n} settled entr{'y' if n == 1 else 'ies'} reopened to be "
+                 f"graded again on days" if n else ""))
+    if filled:
+        print(f"journal: {filled} day(s) with no vendor candle carried forward")
+    moved = _align_open_entries(led, journal["dates"])
+    if moved:
+        print(f"journal: {moved} open entr{'y' if moved == 1 else 'ies'} re-pointed "
+              f"at the bar of their own date")
+
+    if any(str(e.get("asof"))[:10] == asof for e in led.entries):
+        print(f"record: an entry for {asof} already exists — one per day, so this "
+              f"run records nothing new")
+        return journal, led, None, asof
+    return journal, led, journal["dates"].index(asof), asof
+
+
 def _open_ledger(args, *, create: bool):
     kw = {}
     for k in ("r", "q", "hedge_bps", "spread_frac"):
@@ -422,12 +548,25 @@ def _cmd_record(args):
         print(f"de-Americanized {len(chain.quotes)} quotes "
               f"(required for US single-name / ETF options)")
     jpath = _journal_path(args)
-    journal = _load_json(jpath, [])
-    if not journal:
-        journal = list(hist)                      # seed once from vendor history
-    elif hist:
-        journal.append(float(hist[-1]))           # +1 close: today's bar
-    led = _open_ledger(args, create=True)
+    dated = _dated_history(args)
+    today = None
+    if dated is not None:
+        journal_d, led, entry_index, today = _record_dated(args, chain, dated, jpath)
+        journal = journal_d["closes"]
+    else:
+        journal = _load_json(jpath, [])
+        led = _open_ledger(args, create=True)
+        asof = str(chain.asof)[:10] if chain.asof else None
+        if asof and any(str(e.get("asof"))[:10] == asof for e in led.entries):
+            print(f"record: an entry for {asof} already exists — one per day, so "
+                  f"this run records nothing new and adds no bar")
+            entry_index = None
+        else:
+            if not journal:
+                journal = list(hist)              # seed once from vendor history
+            elif hist:
+                journal.append(float(hist[-1]))   # +1 close: today's bar
+            entry_index = len(journal) - 1
     feat = _news_feature(args, chain)
     if feat is not None:
         print(f"news gate: score={feat.score:+.2f} dispersion={feat.dispersion:.2f} "
@@ -437,12 +576,16 @@ def _cmd_record(args):
         from models.events import EventCalendar
         cal = EventCalendar.from_file(args.events_json)
         print(f"event calendar: {len(cal.events)} dated events loaded")
-    e = led.record(chain, journal, len(journal) - 1, BaselineDensityForecaster(),
-                   dte=args.dte, min_vrp=args.min_vrp, news_feature=feat,
-                   calendar=cal, american=bool(getattr(args, "american", False)))
+    e = None
+    if entry_index is not None:
+        e = led.record(chain, journal, entry_index, BaselineDensityForecaster(),
+                       dte=args.dte, min_vrp=args.min_vrp, news_feature=feat,
+                       calendar=cal, american=bool(getattr(args, "american", False)))
     with open(jpath, "w") as fh:
-        json.dump(journal, fh)
-    if e is None:
+        json.dump(journal_d if dated is not None else journal, fh)
+    if entry_index is None:
+        pass
+    elif e is None:
         listed = sorted({q.expiry_days for q in chain.quotes})
         print(f"record: chain gave no usable Q at {args.dte}d — nothing added "
               f"(journal={len(journal)} bars)")
@@ -455,16 +598,26 @@ def _cmd_record(args):
         print(f"record: id={e['id']} asof={e['asof']} spot={e['entry_spot']:,.2f} "
               f"dte={e['dte']} traded={e['traded']} vrp={e['vrp']:+.4f} q_vol={e['q_vol']:.1%} "
               f"(journal={len(journal)} bars; matures at index {e['entry_index'] + e['dte']})")
-    n = led.settle(journal)
+    n = led.settle(_final_bars(journal_d, today) if dated is not None else journal)
     led.save(args.ledger)
     if n:
         print(f"record: settled {n} newly-matured entr{'y' if n == 1 else 'ies'}")
 
 
+def _settle_bars(journal, led):
+    """What `settle` grades against. A dated journal first re-points every open
+    entry at its own date and drops today's still-forming candle."""
+    if isinstance(journal, dict):
+        import datetime as _dt
+        _align_open_entries(led, journal.get("dates", []))
+        return _final_bars(journal, _dt.datetime.now(_dt.timezone.utc).date().isoformat())
+    return journal or []
+
+
 def _cmd_settle(args):
     journal = _load_json(_journal_path(args), [])
     led = _open_ledger(args, create=False)
-    n = led.settle(journal)
+    n = led.settle(_settle_bars(journal, led))
     led.save(args.ledger)
     n_open = sum(1 for x in led.entries if x["status"] == "open")
     print(f"settle: {n} newly matured; {n_open} still open; "
@@ -475,7 +628,7 @@ def _cmd_report(args):
     journal = _load_json(_journal_path(args), None)
     led = _open_ledger(args, create=False)
     if journal:
-        led.settle(journal)
+        led.settle(_settle_bars(journal, led))
         led.save(args.ledger)
     print(led.report().summary())
 

@@ -4,7 +4,7 @@ One page covering the whole system: the flow, every measured number, and how to
 operate it. `ARCHITECTURE.md` explains *why* each module is built the way it is;
 this explains *how the parts run together* and *what they have proven*.
 
-**Scale:** 50 test files · **799 tests, all green** · pure stdlib, no
+**Scale:** 50 test files · **807 tests, all green** · pure stdlib, no
 numpy/scipy/pandas · every load-bearing change mutation-verified. **10 more** require
 numpy (`test_gru.py`, `test_neural.py`): those two files print SKIP rather than a row
 of PASS lines for work that did not happen, so a stdlib machine runs 562 and CI —
@@ -879,6 +879,31 @@ EDGE, the one-shuffle placebo at exactly half the book rejects it, p of exactly
 (the first run overlapped with editing the test file), so no before-number is
 claimed. No engine bug found.
 
+### 2.7q The forward ledger counted runs, not days
+
+Found from the first real deployment's status: **11 entries after about four
+weeks** on a home PC that is not always on at 18:00. The price journal behind the
+paper ledger grew by one close per `record` RUN, so "bar" meant "run". Settlement
+reads `prices[entry_index + dte]`, so an entry made with a 30-day option would
+have been graded at the 30th run after it -- possibly weeks after the option
+expired -- against a hedge path whose "daily" steps spanned several days. A
+second run on the same day shortened the clock the other way. Nothing had been
+graded yet (0 settled), so no published number was affected.
+
+Fixed for sources that can date their closes (Deribit): the journal is now
+`{"dates", "closes"}`, one bar per calendar day, merged from the vendor's dated
+candles on every run. Missed days are filled from the vendor's own history, a
+candle still forming at record time is replaced by its final close next run, a
+second run on the same day records nothing, every open entry is re-pointed at
+the bar of its own date, and only candles of days that have ENDED can settle an
+entry. A legacy list journal is converted on the next run (the original kept as
+`.legacy`), and any entry it had already graded is reopened and graded again on
+days. Sources without dates keep the list, now also refusing a second entry for
+the same day.
+
+Also fixed in passing: a rotation test fixture relied on float rounding that
+Python 3.12+ removed (`sum` became compensated); it now holds on 3.11 and 3.13.
+
 ### 2.8 The volatility input, measured against a known answer
 
 The fetcher discarded 5 of the 6 fields Yahoo already returns. The range carries
@@ -1163,7 +1188,7 @@ print(bootstrap_summary(block_bootstrap(result.trade_pnl)))
 ### 3.6 Tests
 
 ```bash
-for t in tests/test_*.py; do python3 "$t"; done      # 799 tests, 50 files
+for t in tests/test_*.py; do python3 "$t"; done      # 807 tests, 50 files
 ```
 
 Run with `PYTHONDONTWRITEBYTECODE=1`. A same-length constant edit inside one second

@@ -832,9 +832,11 @@ def test_identical_returns_in_a_bucket_have_no_t():
     """Six symbols on one price series, one date, one quadrant: six equal forward
     returns. Their mean is off by an ulp, so the computed sd is ~1e-17, not 0, and
     a t of ~10^16 from that would be read as certainty."""
-    # 6.97% a bar is chosen, not natural: most growth rates give a mean that
-    # rounds back to the value exactly, and this one does not
-    one = [100.0 * 1.0697 ** i for i in range(N6)]
+    # 10.76% a bar is chosen, not natural: most growth rates give a mean that
+    # rounds back to the value exactly. This one does not, under BOTH ways
+    # Python adds floats -- plain left-to-right before 3.12, compensated from
+    # 3.12 on. A first version picked 6.97%, which only worked on the older one.
+    one = [100.0 * 1.1076 ** i for i in range(N6)]
     px = {s: list(one) for s in SIX}
     bench = [100.0] * N6
 
